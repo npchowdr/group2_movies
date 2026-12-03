@@ -17,7 +17,7 @@ def _background_b64(path):
  
 _bg_path = Path(__file__).parent / "black_background_image.jpg"
 # How much to dim the background image: 0 = full-strength image, 1 = solid black.
-BG_DIM = 0.95
+BG_DIM = 0.8
 if _bg_path.exists():
     st.markdown(
         f"""
