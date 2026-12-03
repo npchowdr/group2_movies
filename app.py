@@ -5,7 +5,7 @@ import pandas as pd
 import streamlit as st
  
 from apputil import *
-st.set_page_config(page_title="Movie Budgets & ROI by Genre", page_icon="🎬", layout="wide")
+st.set_page_config(page_title="Movie Investment Explorer", page_icon="🎬", layout="wide")
 
 
 # ---------------------------------------------------------------- background image
@@ -85,10 +85,13 @@ data = filter_data(df, years, exclude_no_bo)
 all_budgets = data["production_budget"].to_numpy(float)
  
 # ---------------------------------------------------------------- header
-st.title("🎬 Movie Budgets & ROI by Genre")
+st.title("🎬 Movie Investment Explorer")
 st.caption(
+    f"Sidebar filters apply to the Budgets, Risk & reward, and Breakouts & timing tabs: "
     f"{len(data):,} films released {years[0]}–{years[1]}. Films with multiple genres "
-    "count toward each of their genres, so genre results overlap."
+    "count toward each of their genres, so genre results overlap. The outcome predictor and "
+    "budget planner always use every film from "
+    f"{YEAR_MIN}–{YEAR_MAX}."
 )
  
 # Compute both datasets up front. Instead of st.stop(), problems are shown
@@ -363,23 +366,26 @@ with tab_extremes:
     st.divider()
     st.subheader("Blockbuster vs. bust")
     subset, biggest, worst = genre_extremes(data, genre_choice)
-    st.plotly_chart(extremes_figure(subset, biggest, worst, genre_choice), width="stretch")
-    st.caption(f"Every {genre_choice} film by budget and ROI, with the biggest-budget film "
-               "and the worst-performing film called out.")
-    c1, c2 = st.columns(2)
-    c1.metric(f"Biggest {genre_choice} blockbuster", biggest["movie"],
-              f"{fmt_money(biggest['production_budget'])} budget, ROI {biggest['roi']:.2f}",
-              delta_color="off")
-    c2.metric(f"Lowest {genre_choice} ROI", worst["movie"],
-              f"{fmt_money(worst['production_budget'])} budget, ROI {worst['roi']:.2f}",
-              delta_color="off")
-    st.info(
-        f"**{biggest['movie']}** ({int(biggest['year'])}) is {genre_choice}'s biggest bet: "
-        f"{fmt_money(biggest['production_budget'])} of budget, returning {biggest['roi']:.1f}x. "
-        f"**{worst['movie']}** ({int(worst['year'])}) is the cautionary tale: "
-        f"{fmt_money(worst['production_budget'])} of budget, and it lost "
-        f"{abs(worst['roi']) * 100:.0f}% of that. Same genre, opposite outcomes."
-    )
+    if subset.empty:
+        st.warning(f"No {genre_choice} films with reported box office in {years[0]}–{years[1]}.")
+    else:
+        st.plotly_chart(extremes_figure(subset, biggest, worst, genre_choice), width="stretch")
+        st.caption(f"Every {genre_choice} film by budget and ROI, with the biggest-budget film "
+                   "and the worst-performing film called out.")
+        c1, c2 = st.columns(2)
+        c1.metric(f"Biggest {genre_choice} blockbuster", biggest["movie"],
+                  f"{fmt_money(biggest['production_budget'])} budget, ROI {biggest['roi']:.2f}",
+                  delta_color="off")
+        c2.metric(f"Lowest {genre_choice} ROI", worst["movie"],
+                  f"{fmt_money(worst['production_budget'])} budget, ROI {worst['roi']:.2f}",
+                  delta_color="off")
+        st.info(
+            f"**{biggest['movie']}** ({int(biggest['year'])}) is {genre_choice}'s biggest bet: "
+            f"{fmt_money(biggest['production_budget'])} of budget, returning {biggest['roi']:.1f}x. "
+            f"**{worst['movie']}** ({int(worst['year'])}) is the cautionary tale: "
+            f"{fmt_money(worst['production_budget'])} of budget, and it lost "
+            f"{abs(worst['roi']) * 100:.0f}% of that. Same genre, opposite outcomes.".replace("$", "\\$")
+        )
  
 with tab_risk_stats:
     st.divider()
@@ -523,7 +529,7 @@ with tab_genre_count:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Films", f"{len(count_films):,}")
         if len(few) < GENRE_COUNT_MIN_FILMS or len(many) < GENRE_COUNT_MIN_FILMS:
-            st.caption(f"Not enough films with both 1–2 and 4+ genres to compare them reliably.")
+            st.caption("Not enough films with both 1–2 and 4+ genres to compare them reliably.")
         else:
             few_budget, many_budget = few["production_budget"].median(), many["production_budget"].median()
             few_gross, many_gross = few["worldwide_gross"].median(), many["worldwide_gross"].median()
@@ -541,172 +547,74 @@ with tab_genre_count:
         st.caption(f"Gray bars have fewer than {GENRE_COUNT_MIN_FILMS} films. Films with no reported gross "
                    "are left out. Hover a bar to see budget, gross, and return together.")
  
-# ------------------------------------------------------------
-# ROI Relationship Analysis
-# ------------------------------------------------------------
- 
+# ===================== ROI relationships =====================
 with tab_roi:
     st.divider()
- 
-    st.subheader(
-        "How Movie Characteristics Relate to ROI"
-    )
- 
+    st.subheader("How movie characteristics relate to ROI")
     st.write(
         "Explore how different movie characteristics relate to ROI. "
         "Movies are divided into four approximately equal groups: "
         "Low, Medium, High, and Very High."
     )
- 
-    # --------------------------------------------------------
-    # Choose movie characteristic
-    # --------------------------------------------------------
- 
+
     selected_name = st.selectbox(
         "Choose a movie characteristic",
         list(ROI_VARIABLES.keys()),
         key="roi_relationship_variable",
     )
- 
-    selected_variable = ROI_VARIABLES[
-        selected_name
-    ]
- 
-    # --------------------------------------------------------
-    # NEW 1: Mean vs Median toggle
-    # --------------------------------------------------------
- 
+    selected_variable = ROI_VARIABLES[selected_name]
+
     roi_statistic = st.radio(
         "Choose ROI summary statistic",
         ["Median ROI", "Mean ROI"],
         horizontal=True,
         key="roi_statistic_choice",
     )
- 
-    # --------------------------------------------------------
-    # Create visualization
-    # --------------------------------------------------------
- 
-    fig, correlation, summary, movie_count = (
-        roi_relationship_figure(
-            df,
-            selected_variable,
-            selected_name,
-            roi_statistic,
+
+    if len(prepare_roi_data(data)) < 8:
+        st.warning(f"Not enough films with reported box office in {years[0]}–{years[1]} to compare groups.")
+    else:
+        fig, correlation, summary, movie_count = roi_relationship_figure(
+            data, selected_variable, selected_name, roi_statistic,
         )
-    )
- 
-    st.plotly_chart(
-        fig,
-        width="stretch",
-    )
- 
-    # --------------------------------------------------------
-    # Main metrics
-    # --------------------------------------------------------
- 
-    col1, col2 = st.columns(2)
- 
-    with col1:
-        st.metric(
-            "Pearson correlation (r)",
-            f"{correlation:.3f}",
+        st.plotly_chart(fig, width="stretch")
+
+        col1, col2 = st.columns(2)
+        col1.metric("Pearson correlation (r)", f"{correlation:.3f}")
+        col2.metric("Movies analyzed", f"{movie_count:,}")
+
+        comparison = roi_comparison_metrics(summary, roi_statistic)
+        strongest_name, strongest_r = strongest_roi_relationship(data)
+
+        st.subheader("Quick analysis")
+        col3, col4, col5 = st.columns(3)
+        col3.metric(
+            "Strongest ROI relationship", strongest_name, f"r = {strongest_r:.3f}", delta_color="off",
+            help="Leaves out domestic, foreign and worldwide gross: ROI is calculated from gross, "
+                 "so those are always related to it.",
         )
- 
-    with col2:
-        st.metric(
-            "Movies analyzed",
-            f"{movie_count:,}",
+        col4.metric(
+            f"Highest {roi_statistic} group", comparison["highest_group"],
+            f"{comparison['highest_roi']:.2f} ROI", delta_color="off",
         )
- 
-    # --------------------------------------------------------
-    # NEW 2, 3, 4: Quick analysis
-    # --------------------------------------------------------
- 
-    comparison = roi_comparison_metrics(
-        summary,
-        roi_statistic,
-    )
- 
-    strongest_name, strongest_r = (
-        strongest_roi_relationship(df)
-    )
- 
-    st.subheader("Quick Analysis")
- 
-    col3, col4, col5 = st.columns(3)
- 
-    # Strongest relationship
-    with col3:
-        st.metric(
-            "Strongest ROI Relationship",
-            strongest_name,
-            f"r = {strongest_r:.3f}",
+        col5.metric("Low → Very High ROI change", f"{comparison['roi_change']:+.2f}")
+
+        st.subheader("Key insight")
+        st.info(roi_key_insight(summary, correlation, selected_name, roi_statistic))
+
+        st.subheader(f"{selected_name} group ranges")
+        st.write(
+            "The ranges below show what Low, Medium, High, "
+            "and Very High represent for the selected characteristic."
         )
- 
-    # Highest ROI group
-    with col4:
-        st.metric(
-            f"Highest {roi_statistic} Group",
-            comparison["highest_group"],
-            f"{comparison['highest_roi']:.2f} ROI",
+        st.dataframe(create_range_table(summary, selected_name), width="stretch", hide_index=True)
+
+        st.caption(
+            "Each level contains approximately 25% of the movies. "
+            "Hover over the graph to see the value range, median ROI, "
+            "mean ROI, and number of movies in each group."
         )
- 
-    # Low to Very High change
-    with col5:
-        st.metric(
-            "Low → Very High ROI Change",
-            f"{comparison['roi_change']:+.2f}",
+        st.caption(
+            "Uses the films that match the sidebar year range and have reported box office. "
+            "The Pearson correlation measures only a straight-line relationship."
         )
- 
-    # --------------------------------------------------------
-    # Key Insight
-    # --------------------------------------------------------
- 
-    st.subheader("Key Insight")
- 
-    insight = roi_key_insight(
-        summary,
-        correlation,
-        selected_name,
-        roi_statistic,
-    )
- 
-    st.info(insight)
- 
-    # --------------------------------------------------------
-    # Quartile ranges
-    # --------------------------------------------------------
- 
-    st.subheader(
-        f"{selected_name} Group Ranges"
-    )
- 
-    st.write(
-        "The ranges below show what Low, Medium, High, "
-        "and Very High represent for the selected characteristic."
-    )
- 
-    range_table = create_range_table(
-        summary,
-        selected_name,
-    )
- 
-    st.dataframe(
-        range_table,
-        width="stretch",
-        hide_index=True,
-    )
- 
-    st.caption(
-        "Each level contains approximately 25% of the movies. "
-        "Hover over the graph to see the value range, median ROI, "
-        "mean ROI, and number of movies in each group."
-    )
- 
-    st.caption(
-        "The Pearson correlation and strongest relationship "
-        "are calculated using the movies remaining after the "
-        "current Streamlit filters."
-    )
- 

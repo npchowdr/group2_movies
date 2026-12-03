@@ -128,8 +128,11 @@ def risk_reward_figure(risk: pd.DataFrame) -> go.Figure:
 
 # ---------------------------------------------------------------- Q1/Q3: genre extremes
 def genre_extremes(df: pd.DataFrame, genre: str) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Films in `genre`, plus the biggest-budget film and the lowest-ROI film in it."""
+    """Films in `genre`, plus the biggest-budget film and the lowest-ROI film in it
+    (both None when the genre has no films with a usable ROI)."""
     subset = df[df[genre] == 1].dropna(subset=["roi", "production_budget"])
+    if subset.empty:
+        return subset, None, None
     biggest = subset.loc[subset["production_budget"].idxmax()]
     worst = subset.loc[subset["roi"].idxmin()]
     return subset, biggest, worst
@@ -420,6 +423,9 @@ ROI_VARIABLES = {
     "Worldwide Gross": "worldwide_gross",
     "Vote Average": "vote_average",
 }
+# Grosses are part of ROI itself (ROI = gross / budget - 1), so they are left out when
+# looking for the characteristic most related to ROI.
+ROI_GROSS_VARIABLES = {"Domestic Gross", "Foreign Gross", "Worldwide Gross"}
 
 
 def prepare_roi_data(df):
@@ -455,11 +461,12 @@ def roi_relationship_data(df, variable):
 
     correlation = data[variable].corr(data["roi"])
 
+    # Ranking first breaks ties, so there are always four groups even when
+    # many films share the same value at a quartile boundary.
     data["Level"] = pd.qcut(
-        data[variable],
+        data[variable].rank(method="first"),
         q=4,
         labels=["Low", "Medium", "High", "Very High"],
-        duplicates="drop",
     )
 
     summary = (
@@ -652,7 +659,8 @@ def roi_comparison_metrics(summary, roi_statistic):
 
 def strongest_roi_relationship(df):
     """
-    Find the characteristic with the strongest absolute correlation with ROI.
+    Find the characteristic with the strongest absolute correlation with ROI,
+    leaving out the gross columns (they are part of how ROI is calculated).
     """
 
     data = prepare_roi_data(df)
@@ -660,6 +668,7 @@ def strongest_roi_relationship(df):
     correlations = {
         display_name: data[column].corr(data["roi"])
         for display_name, column in ROI_VARIABLES.items()
+        if display_name not in ROI_GROSS_VARIABLES
     }
 
     valid_correlations = {
