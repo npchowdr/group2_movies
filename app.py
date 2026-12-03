@@ -39,9 +39,28 @@ if _bg_path.exists():
 cached_load = st.cache_data(load_data)
 cached_outcome_films = st.cache_data(load_outcome_films)
 cached_outcome_model = st.cache_resource(train_outcome_model)   # trained once, reused on every rerun
-cached_planner_types = st.cache_data(planner_types)
-cached_planner_draws = st.cache_data(planner_draws)
-cached_recommend_slates = st.cache_data(recommend_slates)
+
+
+# Budget planner. Both functions take only small values, so Streamlit's cache check on each rerun
+# is instant (passing the large simulated-years array in would make it re-check ~2 MB every time).
+@st.cache_resource
+def planner_setup(path: str, market_strength: float):
+    """Film types table, their typical costs, and the simulated years (shared, read-only)."""
+    films = cached_outcome_films(path)
+    film_types, multiples = planner_types(films)
+    draws = planner_draws(multiples, market_factors(films).to_numpy(), market_strength)
+    return film_types, film_types["Cost"].to_numpy(float), draws
+
+
+@st.cache_data
+def planner_recommend(path: str, market_strength: float, budget: float, max_type: int,
+                      max_films: int, breakeven: float):
+    _, costs, draws = planner_setup(path, market_strength)
+    return recommend_slates(costs, draws, budget, max_type, max_films, breakeven)
+
+
+def signed_money(v: float) -> str:
+    return ("+" if v >= 0 else "-") + fmt_money(abs(v))
  
 # ---------------------------------------------------------------- data source
 default_path = Path(__file__).parent / "movie_roi.csv"
@@ -171,31 +190,38 @@ with tab_planner:
         st.info("The planner needs **data/movie_roi_tmdb.csv** (the TMDB-enriched file) next to this script.")
     else:
         # Uses every 2010-2018 film with reported box office, so the sidebar filters don't change it.
-        film_types, type_multiples = cached_planner_types(cached_outcome_films(planner_file))
-        type_costs = film_types["Cost"].to_numpy(float)
-        type_draws = cached_planner_draws(type_multiples)
-
         p1, p2, p3 = st.columns([1.2, 1, 1.2])
         plan_budget = p1.slider("Annual production budget (millions of dollars)", 50, 2000, 500, 25,
                                 key="plan_budget") * 1e6
         plan_risk = p2.radio("Risk level", list(PLANNER_RISK_LEVELS), index=1, key="plan_risk",
                              help="Conservative: lowest chance of losing money. Balanced: best typical "
                                   "year. Aggressive: best good year (the best 1 in 10).")
-        breakeven_label = p3.radio("Break even at", list(PLANNER_BREAKEVEN), key="plan_breakeven",
-                                   help="Production budget leaves out marketing (often as much again), and "
-                                        "theaters keep about half the box office. 2.5x is a common rule of "
-                                        "thumb for the gross a film needs to actually make money.")
-        plan_breakeven = PLANNER_BREAKEVEN[breakeven_label]
-        with st.expander("Slate limits"):
-            l1, l2 = st.columns(2)
+        plan_breakeven = PLANNER_BREAKEVEN
+        p3.markdown(f"**Break even at {plan_breakeven:g}x budget**",
+                    help="Production budget leaves out marketing (often as much again), and theaters keep "
+                         f"about half the box office. {plan_breakeven:g}x is a common rule of thumb for the "
+                         "gross a film needs to actually make money.")
+        p3.caption("A slate loses money if its box office gross is less than "
+                   f"{plan_breakeven:g} times what it spent.")
+        with st.expander("More settings"):
+            l1, l2, l3 = st.columns(3)
             plan_max_type = l1.slider("Most films of one type", 1, 5, 3, key="plan_max_type",
                                       help="Stops the planner from making ten horror films: audiences "
                                            "and release dates for one kind of film run out.")
             plan_max_films = l2.slider("Most films in the year", 4, 25, 15, key="plan_max_films",
                                        help="Large studios release roughly 10 to 25 films a year.")
+            market_label = l3.radio(
+                "Good and bad years for the whole industry", list(PLANNER_MARKET), key="plan_market",
+                help=f"Some years every film does better or worse. In {YEAR_MIN}–{YEAR_MAX} the typical "
+                     "film's return ranged from 18% below to 16% above normal. Each simulated year borrows "
+                     "one real year's swing and applies it to every film. 'Twice as strong' imagines "
+                     "rougher years than our data has.")
+        plan_market = PLANNER_MARKET[market_label]
 
-        recs = cached_recommend_slates(type_costs, type_draws, plan_budget, plan_max_type,
-                                       plan_max_films, plan_breakeven)
+        planner_path = str(planner_file)
+        film_types, type_costs, type_draws = planner_setup(planner_path, plan_market)
+        recs = planner_recommend(planner_path, plan_market, plan_budget, plan_max_type,
+                                 plan_max_films, plan_breakeven)
         if recs is None:
             st.warning(f"No film type costs {fmt_money(plan_budget)} or less.")
         else:
@@ -217,7 +243,8 @@ with tab_planner:
                              "Bust", "Breakout", "Films"]]
             edited = st.data_editor(
                 editor, hide_index=True, width="stretch",
-                key=f"plan_editor_{plan_budget}_{plan_risk}_{plan_max_type}_{plan_max_films}_{plan_breakeven}",
+                key=f"plan_editor_{plan_budget}_{plan_risk}_{plan_max_type}_{plan_max_films}_{plan_breakeven}"
+                    f"_{plan_market}",
                 disabled=[c for c in editor.columns if c != "Films planned"],
                 column_config={
                     "Films planned": st.column_config.NumberColumn(
@@ -247,23 +274,35 @@ with tab_planner:
                     st.warning(f"This slate costs {fmt_money(spent)}, which is "   # \$ so $ isn't read as math
                                f"{fmt_money(spent - plan_budget)} over budget.".replace("$", "\\$"))
 
+                # Returns are measured on the budget (or on the spend, if the slate goes over budget).
+                base = max(plan_budget, spent)
+                rec_base = max(plan_budget, float(recs[plan_risk] @ type_costs))
+
                 def vs_rec(key, pct=False):   # change from the recommended slate, shown only once edited
-                    d = mine[key] - rec[key]
-                    if not customized or abs(d) < 1e-9:
+                    d = mine[key] * base - rec[key] * rec_base if not pct else mine[key] - rec[key]
+                    if not customized or abs(d) < (1e-9 if pct else 5e5):
                         return None
-                    return f"{d * 100:+.1f} pts vs. recommended" if pct else f"{d:+.2f}x vs. recommended"
+                    return f"{d * 100:+.1f} pts vs. recommended" if pct else f"{signed_money(d)} vs. recommended"
 
                 m1, m2, m3, m4, m5 = st.columns(5)
                 m1.metric("Spent", fmt_money(spent), f"{int(my_slate.sum())} films", delta_color="off")
-                m2.metric("Typical year", f"{mine['typical_year']:.2f}x", vs_rec("typical_year"),
-                          help="Median simulated year: (gross + unspent money) / budget.")
-                m3.metric("Bad year", f"{mine['bad_year']:.2f}x", vs_rec("bad_year"),
-                          help="1 in 10 simulated years is worse than this.")
-                m4.metric("Good year", f"{mine['good_year']:.2f}x", vs_rec("good_year"),
-                          help="1 in 10 simulated years is better than this.")
+                m2.metric("Typical year", fmt_money(mine["typical_year"] * base), vs_rec("typical_year"),
+                          help=f"Box office gross plus any unspent money in the median simulated year: "
+                               f"{mine['typical_year']:.2f}x the budget.")
+                m3.metric("Bad year", fmt_money(mine["bad_year"] * base), vs_rec("bad_year"),
+                          help=f"1 in 10 simulated years brings back less than this "
+                               f"({mine['bad_year']:.2f}x the budget).")
+                m4.metric("Good year", fmt_money(mine["good_year"] * base), vs_rec("good_year"),
+                          help=f"1 in 10 simulated years brings back more than this "
+                               f"({mine['good_year']:.2f}x the budget).")
                 m5.metric("Chance of losing money", f"{mine['lose_money']:.0%}", vs_rec("lose_money", pct=True),
                           delta_color="inverse",
-                          help=f"Share of simulated years whose return is below {plan_breakeven:g}x.")
+                          help=f"Share of simulated years that bring back less than {plan_breakeven:g}x the budget.")
+                margin = (mine["typical_year"] - plan_breakeven) * base
+                st.caption(
+                    (f"In a typical year this slate brings back {mine['typical_year']:.2f}x its budget: "
+                     f"{fmt_money(abs(margin))} {'above' if margin >= 0 else 'below'} the break-even point of "
+                     f"{fmt_money(plan_breakeven * base)} ({plan_breakeven:g}x).").replace("$", "\\$"))
 
                 st.plotly_chart(slate_figure(my_returns, plan_breakeven,
                                              rec_returns[plan_risk] if customized else None), width="stretch")
@@ -272,6 +311,8 @@ with tab_planner:
             st.dataframe(
                 pd.DataFrame([{"Risk level": risk, "Slate": slate_text(s), "Films": int(s.sum()),
                                "Spent": float(s @ type_costs) / 1e6,
+                               "Typical year back": rec_stats[risk]["typical_year"]
+                               * max(plan_budget, float(s @ type_costs)) / 1e6,
                                "Typical year": rec_stats[risk]["typical_year"],
                                "Bad year": rec_stats[risk]["bad_year"],
                                "Good year": rec_stats[risk]["good_year"],
@@ -280,6 +321,7 @@ with tab_planner:
                 hide_index=True, width="stretch",
                 column_config={
                     "Spent": st.column_config.NumberColumn(format="$%.0fM"),
+                    "Typical year back": st.column_config.NumberColumn(format="$%.0fM"),
                     **{c: st.column_config.NumberColumn(format="%.2fx")
                        for c in ["Typical year", "Bad year", "Good year"]},
                     "Chance of losing money": st.column_config.NumberColumn(format="%.0f%%"),
@@ -288,10 +330,11 @@ with tab_planner:
             st.caption(
                 f"How it works: each film type's outcomes come from the real {YEAR_MIN}–{YEAR_MAX} films that "
                 f"fit it (a film can fit more than one type). The app simulates the year {PLANNER_SIMS:,} "
-                "times, each time drawing every planned film's gross / budget from those real films. "
-                "Limits: films are treated as independent, so a big slate looks safer than it would in a bad "
-                "year for the whole industry, and production budgets leave out marketing (try the 2.5x "
-                "break-even to allow for it)."
+                "times, each time drawing every planned film's gross / budget from those real films and "
+                "applying one real year's industry-wide swing to all of them. Limits: our nine years had no "
+                "truly bad year for the industry (the worst was 18% below normal), so even with swings on, a "
+                "big slate may look safer than it is; and the films in our data are ones with a reported box "
+                "office, so quiet flops are under-counted."
             )
 
 # ======================= Budget distribution =======================
