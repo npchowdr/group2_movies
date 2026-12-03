@@ -1,12 +1,152 @@
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import streamlit as st
+
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
 
 from apputil import *
 st.set_page_config(page_title="Movie Budgets & ROI by Genre", page_icon="🎬", layout="wide")
 
 cached_load = st.cache_data(load_data)
+
+@st.cache_resource
+def train_roi_predictor():
+
+    # Load the TMDB-enriched dataset used by the Random Forest model
+    model_data = pd.read_csv(
+        Path(__file__).parent / "data" / "movie_roi_tmdb.csv"
+    )
+
+    # Keep movies with reported box office
+    model_data = model_data[
+        model_data["no_reported_box_office"] == False
+    ].copy()
+
+    model_data = model_data.replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+
+    # Clean certification
+    model_data["us_certification"] = (
+        model_data["us_certification"]
+        .astype("string")
+        .str.strip()
+        .fillna("Unknown")
+    )
+
+    # Convert certification to dummy variables
+    certification_columns = pd.get_dummies(
+        model_data["us_certification"],
+        prefix="cert",
+        dtype=int,
+    )
+
+    model_data = pd.concat(
+        [model_data, certification_columns],
+        axis=1,
+    )
+
+    # TMDB flag columns
+    tmdb_flag_columns = [
+        "is_sequel",
+        "based_on_book",
+        "based_on_true_story",
+        "based_on_comic",
+        "based_on_video_game",
+        "is_remake",
+    ]
+
+    for column in tmdb_flag_columns:
+        model_data[column] = (
+            model_data[column]
+            .astype("boolean")
+            .fillna(False)
+            .astype(int)
+        )
+
+    certification_features = list(
+        certification_columns.columns
+    )
+
+    # Same features as vasundara_random_forest.py
+    model_features = [
+        "production_budget",
+        "month",
+        "runtime",
+    ] + GENRES + tmdb_flag_columns + certification_features
+
+    # Create bust and breakout targets
+    model_data["gross_multiple"] = (
+        model_data["worldwide_gross"] /
+        model_data["production_budget"]
+    )
+
+    model_data["bust"] = (
+        model_data["gross_multiple"] < 1
+    ).astype(int)
+
+    model_data["breakout"] = (
+        model_data["gross_multiple"] >= 6
+    ).astype(int)
+    # Keep complete rows
+    model_df = model_data[
+        ["year", "roi", "bust", "breakout"] + model_features
+    ].dropna().copy()
+
+    # Same training period as the Random Forest file
+    train_df = model_df[
+        model_df["year"].between(2010, 2016)
+    ].copy()
+
+    X_train = train_df[model_features]
+    y_train = train_df["roi"]
+
+    # Same Random Forest settings
+    roi_model = RandomForestRegressor(
+        n_estimators=300,
+        random_state=42,
+        min_samples_leaf=3,
+    )
+
+    roi_model.fit(
+        X_train,
+        y_train,
+    )
+    # Bust classifier
+    bust_model = RandomForestClassifier(
+         n_estimators=300,
+         random_state=42,
+         min_samples_leaf=3,
+         class_weight="balanced",
+    )
+
+    bust_model.fit(
+        X_train,
+        train_df["bust"],
+    )
+
+    # Breakout classifier
+    breakout_model = RandomForestClassifier(
+        n_estimators=300,
+        random_state=42,
+        min_samples_leaf=3,
+        class_weight="balanced",
+    )
+
+    breakout_model.fit(
+        X_train,
+        train_df["breakout"],
+    )
+
+    return (
+    roi_model,
+    bust_model,
+    breakout_model,
+    model_features,
+    )
 
 # ---------------------------------------------------------------- data source
 default_path = Path(__file__).parent / "movie_roi.csv"
@@ -72,12 +212,14 @@ risk_problem = ("No genres meet the minimum-films threshold for this year range.
 
 # ---------------------------------------------------------------- tabs
 (tab_curve, tab_budget_stats,
- tab_risk, tab_extremes, tab_risk_stats, tab_low_budget_breakouts, tab_release_month, tab_genre_count, tab_roi) = st.tabs([
+ tab_risk, tab_extremes, tab_risk_stats, tab_low_budget_breakouts,
+ tab_release_month, tab_genre_count, tab_roi, tab_predictor) = st.tabs([
     "📈 Budget curves", "📋 Budget stats",
     "📊 Risk vs. reward", "⭐ Blockbuster vs. bust",
     "📋 ROI stats", "🚀 Low-budget breakouts",
     "📅 Best release month", "🧩 Number of genres",
-    "📈 ROI Relationships"
+    "📈 ROI Relationships",
+    "🤖 Movie Predictor"
 ])
 
 # ======================= Budget distribution =======================
@@ -318,7 +460,7 @@ with tab_genre_count:
                    "are left out. Hover a bar to see budget, gross, and return together.")
 
 # ------------------------------------------------------------
-# ROI Relationship Analysis - Vasundara
+# ROI Relationship Analysis 
 # ------------------------------------------------------------
 
 with tab_roi:
@@ -483,4 +625,251 @@ with tab_roi:
         "The Pearson correlation and strongest relationship "
         "are calculated using the movies remaining after the "
         "current Streamlit filters."
+    )
+    # ============================================================
+# Movie Performance Predictor - Vasundara
+# ============================================================
+
+with tab_predictor:
+
+    st.subheader("🎬 Movie Performance Predictor")
+
+    st.write(
+        "Enter pre-release movie characteristics to estimate "
+        "ROI, bust risk, and breakout potential."
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        prediction_budget = st.number_input(
+            "Production Budget ($)",
+            min_value=100000,
+            max_value=500000000,
+            value=30000000,
+            step=1000000,
+        )
+
+        prediction_runtime = st.number_input(
+            "Runtime (minutes)",
+            min_value=60,
+            max_value=240,
+            value=110,
+        )
+
+        prediction_month = st.selectbox(
+            "Release Month",
+            list(range(1, 13)),
+        )
+
+        prediction_genre = st.selectbox(
+            "Primary Genre",
+            GENRES,
+        )
+
+    with col2:
+
+        prediction_certification = st.selectbox(
+            "Certification",
+            [
+                "G",
+                "PG",
+                "PG-13",
+                "R",
+                "NC-17",
+                "NR",
+                "Unknown",
+            ],
+        )
+
+        prediction_sequel = st.checkbox("Sequel")
+        prediction_remake = st.checkbox("Remake")
+        prediction_book = st.checkbox("Based on a Book")
+        prediction_true_story = st.checkbox("Based on a True Story")
+        prediction_comic = st.checkbox("Based on a Comic")
+        prediction_video_game = st.checkbox("Based on a Video Game")
+
+    predict_button = st.button(
+        "Predict Movie Performance",
+        type="primary",
+    )
+    # --------------------------------------------------------
+# Prepare movie input
+# --------------------------------------------------------
+
+movie_input = {
+    "production_budget": prediction_budget,
+    "month": prediction_month,
+    "runtime": prediction_runtime,
+}
+
+# Genre features
+for genre in GENRES:
+    movie_input[genre] = (
+        1 if genre == prediction_genre else 0
+    )
+
+# Movie characteristic features
+movie_input["is_sequel"] = int(prediction_sequel)
+movie_input["based_on_book"] = int(prediction_book)
+movie_input["based_on_true_story"] = int(prediction_true_story)
+movie_input["based_on_comic"] = int(prediction_comic)
+movie_input["based_on_video_game"] = int(prediction_video_game)
+movie_input["is_remake"] = int(prediction_remake)
+
+# Certification features
+certifications = [
+    "G",
+    "NC-17",
+    "NR",
+    "PG",
+    "PG-13",
+    "R",
+    "Unknown",
+]
+
+for certification in certifications:
+    column_name = f"cert_{certification}"
+
+    movie_input[column_name] = (
+        1 if certification == prediction_certification else 0
+    )
+
+# --------------------------------------------------------
+# Show prepared input when button is clicked
+# --------------------------------------------------------
+if predict_button:
+
+    # Load the trained models
+    (
+        roi_model,
+        bust_model,
+        breakout_model,
+        roi_features,
+    ) = train_roi_predictor()
+
+    # Convert the user's movie information into a DataFrame
+    movie_input_df = pd.DataFrame(
+        [movie_input]
+    )
+
+    # Make sure the input columns match the model training columns
+    movie_input_df = movie_input_df.reindex(
+        columns=roi_features,
+        fill_value=0,
+    )
+
+    # --------------------------------------------------------
+    # Predictions
+    # --------------------------------------------------------
+
+    # Predict ROI
+    predicted_roi = roi_model.predict(
+        movie_input_df
+    )[0]
+
+    # Convert predicted ROI into gross multiple
+    gross_multiple = predicted_roi + 1
+
+    # Estimate worldwide gross in dollars
+    estimated_gross = (
+        prediction_budget * gross_multiple
+    )
+
+    # Predict bust probability
+    bust_probability = bust_model.predict_proba(
+        movie_input_df
+    )[0, 1]
+
+    # Predict breakout probability
+    breakout_probability = breakout_model.predict_proba(
+        movie_input_df
+    )[0, 1]
+
+    # --------------------------------------------------------
+    # Display prediction results
+    # --------------------------------------------------------
+
+    st.success(
+        "Movie performance prediction completed."
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Predicted ROI",
+        f"{predicted_roi:.2f}",
+    )
+
+    col2.metric(
+        "Estimated Worldwide Gross",
+        f"${estimated_gross / 1_000_000:.1f}M"
+    )
+
+    col3.metric(
+        "Bust Probability",
+        f"{bust_probability:.1%}",
+    )
+
+    col4.metric(
+        "Breakout Probability",
+        f"{breakout_probability:.1%}",
+    )
+
+    # --------------------------------------------------------
+    # Prediction Summary
+    # --------------------------------------------------------
+
+    st.subheader(
+        "Prediction Summary"
+    )
+
+    st.write(
+        f"The model estimates a worldwide gross of approximately "
+        f"**{gross_multiple:.2f}× the production budget**."
+    )
+
+    # Bust risk interpretation
+    if bust_probability >= 0.50:
+
+        st.warning(
+            "This movie has a relatively high predicted bust risk."
+        )
+
+    elif bust_probability >= 0.30:
+
+        st.info(
+            "This movie has a moderate predicted bust risk."
+        )
+
+    else:
+
+        st.success(
+            "This movie has a relatively low predicted bust risk."
+        )
+
+    # Breakout potential interpretation
+    if breakout_probability >= 0.50:
+
+        st.success(
+            "The model shows strong breakout potential."
+        )
+
+    elif breakout_probability >= 0.25:
+
+        st.info(
+            "The movie shows some breakout potential."
+        )
+
+    else:
+
+        st.write(
+            "The model predicts relatively low breakout potential."
+        )
+
+    # Model disclaimer
+    st.caption(
+        "These predictions are estimates based on historical movie data "
+        "and should be used for comparison and exploration, not as guaranteed outcomes."
     )
