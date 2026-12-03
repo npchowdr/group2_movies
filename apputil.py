@@ -4,11 +4,14 @@ Pure data / plotting logic — no Streamlit calls — so it can be imported and 
 """
 
 
-
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 YEAR_MIN, YEAR_MAX = 2010, 2018  # years with a meaningful sample (~120-200 films each)
 GENRES = [
@@ -329,7 +332,7 @@ def mean_std_table(df, genres=GENRES):
     return pd.DataFrame(rows).sort_values("Average budget", ascending=False).reset_index(drop=True)
 
 
-# ---------------------------------------------------------------- Q1: low-budget breakouts (TH)
+# ---------------------------------------------------------------- Q1: low-budget breakouts
 ALL_GENRES = "All genres"
 BUDGET_STEPS = [1e6, 2e6, 3e6, 5e6, 7e6, 9e6, 12e6, 15e6, 20e6, 30e6, 50e6, 100e6, 425e6]
 
@@ -407,7 +410,7 @@ def breakout_figure(df: pd.DataFrame, max_budget: float = 9e6, genre: str = ALL_
     return fig
 
 # ------------------------------------------------------------
-# ROI Relationship Analysis - Vasundara
+# ROI Relationship Analysis
 # ------------------------------------------------------------
 ROI_VARIABLES = {
     "Popularity": "popularity",
@@ -752,7 +755,7 @@ def roi_relationship_figure(
 
     return fig, correlation, summary, movie_count
 
-# ---------------------------------------------------------------- Q2: release-month seasonality (TH)
+# ---------------------------------------------------------------- Q2: release-month seasonality
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 SEASON_MIN_FILMS = 5   # months with fewer films than this are grayed out as unreliable
 SEASON_MEASURES = {
@@ -820,7 +823,7 @@ def season_figure(table: pd.DataFrame, measure: str, baseline: float, genre: str
     return fig
 
 
-# ---------------------------------------------------------------- Q3: number of genres (TH)
+# ---------------------------------------------------------------- Q3: number of genres
 GENRE_COUNT_ORDER = ["1", "2", "3", "4", "5+"]
 GENRE_COUNT_MIN_FILMS = 5   # bars with fewer films than this are grayed out as unreliable
 GENRE_COUNT_MEASURES = {
@@ -881,4 +884,293 @@ def genre_count_figure(table: pd.DataFrame, measure: str, primary: str) -> go.Fi
                    ticksuffix="" if is_money else "x"),
         hoverlabel=dict(align="left"),
     )
+    return fig
+
+
+# ---------------------------------------------------------------- outcome predictor
+# Predicts the odds that a film idea busts, lands in the middle, or breaks out, using only what a
+# studio knows BEFORE release. Two simple models are averaged: a logistic regression (steady,
+# easy to explain) and a random forest (catches combinations the regression can't).
+# Tested on films it never saw (rolling forward through 2014-2018), this beats the earlier
+# budget + genre model: bust AUC 0.73 vs 0.69, and better-calibrated probabilities.
+OUTCOME_LABELS = ["Bust", "Middle", "Breakout"]
+OUTCOME_COLORS = ["#c4501b", "#d49a14", "#0b86a6"]   # burnt orange, mustard gold, peacock teal
+OUTCOME_BREAKOUT_ROI = 5.0                           # breakout = grossed 6x its budget or more
+OUTCOME_RATINGS = ["G", "PG", "PG-13", "R"]
+OUTCOME_SOURCES = {                                  # label shown in the app -> column in the TMDB file
+    "Book": "based_on_book", "Comic": "based_on_comic", "True story": "based_on_true_story",
+    "Video game": "based_on_video_game", "Remake / reboot": "is_remake",
+}
+OUTCOME_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
+                  "September", "October", "November", "December"]
+OUTCOME_BASE_FEATURES = ["log_budget"] + GENRES      # the earlier, simpler model
+OUTCOME_FEATURES = (OUTCOME_BASE_FEATURES + ["holiday", "summer", "fall", "runtime"]
+                    + [f"rated_{r}" for r in OUTCOME_RATINGS] + ["is_sequel"]
+                    + list(OUTCOME_SOURCES.values()))
+
+
+def load_outcome_films(source) -> pd.DataFrame:
+    """2010-2018 films from the TMDB-enriched file that have a budget and a usable ROI."""
+    films = pd.read_csv(source)
+    films = films[films["year"].between(YEAR_MIN, YEAR_MAX) & (films["production_budget"] > 0)]
+    films = films.dropna(subset=["roi"]).copy()   # drops films with no reported box office
+    films[GENRES] = films[GENRES].fillna(0).astype(int)
+    return films
+
+
+def outcome_features(films: pd.DataFrame, runtime_fill: float) -> pd.DataFrame:
+    """Model inputs, all known before release. Month becomes three season flags
+    (holiday = Nov-Dec, summer = May-Jul, fall = Aug-Oct; winter/spring is the baseline)."""
+    X = pd.DataFrame(index=films.index)
+    X["log_budget"] = np.log10(films["production_budget"])
+    for g in GENRES:
+        X[g] = films[g]
+    X["holiday"] = films["month"].isin([11, 12]).astype(int)
+    X["summer"] = films["month"].isin([5, 6, 7]).astype(int)
+    X["fall"] = films["month"].isin([8, 9, 10]).astype(int)
+    X["runtime"] = films["runtime"].fillna(runtime_fill)
+    for r in OUTCOME_RATINGS:
+        X[f"rated_{r}"] = (films["us_certification"] == r).astype(int)
+    X["is_sequel"] = films["is_sequel"].eq(True).astype(int)
+    for col in OUTCOME_SOURCES.values():
+        X[col] = films[col].eq(True).astype(int)
+    return X[OUTCOME_FEATURES]
+
+
+def outcome_classes(roi: pd.Series) -> np.ndarray:
+    """0 = bust (ROI < 0), 1 = middle (0 <= ROI < 5), 2 = breakout (ROI >= 5)."""
+    return np.select([roi < 0, roi < OUTCOME_BREAKOUT_ROI], [0, 1], default=2)
+
+
+class OutcomeModel:
+    """Average of a logistic regression and a random forest, predicting [bust, middle, breakout].
+    The regression is scaled and shrunk (C=0.03) so ~35 inputs on ~1,450 films don't overfit;
+    the forest uses leaves of at least 8 films for the same reason."""
+
+    def __init__(self, features: list[str] = OUTCOME_FEATURES, use_forest: bool = True):
+        self.features, self.use_forest = features, use_forest
+
+    def fit(self, films: pd.DataFrame):
+        self.runtime_fill_ = float(films["runtime"].median())
+        X = outcome_features(films, self.runtime_fill_)[self.features]
+        y = outcome_classes(films["roi"])
+        self.logit_ = make_pipeline(StandardScaler(), LogisticRegression(C=0.03, max_iter=3000)).fit(X, y)
+        self.forest_ = (RandomForestClassifier(n_estimators=300, min_samples_leaf=8, random_state=0, n_jobs=-1)
+                        .fit(X, y) if self.use_forest else None)
+        return self
+
+    def predict_proba(self, films: pd.DataFrame) -> np.ndarray:
+        X = outcome_features(films, self.runtime_fill_)[self.features]
+        p = self.logit_.predict_proba(X)
+        return (p + self.forest_.predict_proba(X)) / 2 if self.forest_ is not None else p
+
+
+def train_outcome_model(films: pd.DataFrame) -> OutcomeModel:
+    return OutcomeModel().fit(films)
+
+
+def predict_outcomes(model: OutcomeModel, budget_millions: float, genres: list[str], month: int,
+                     rating: str, runtime: float, is_sequel: bool, sources: list[str]) -> np.ndarray:
+    """Chances of [bust, middle, breakout] for one film idea; they sum to 1."""
+    row = {"production_budget": budget_millions * 1e6, "month": month, "runtime": runtime,
+           "us_certification": rating, "is_sequel": is_sequel}
+    row.update({g: int(g in genres) for g in GENRES})
+    row.update({col: label in sources for label, col in OUTCOME_SOURCES.items()})
+    return model.predict_proba(pd.DataFrame([row]))[0]
+
+
+def outcome_base_rates(films: pd.DataFrame) -> np.ndarray:
+    """Share of all films that busted / landed in the middle / broke out (for reference)."""
+    classes = outcome_classes(films["roi"])
+    return np.bincount(classes, minlength=3) / len(classes)
+
+
+def evaluate_outcome_model(films: pd.DataFrame, first_test_year: int = 2014) -> pd.DataFrame:
+    """Rolling-forward test: for each year from first_test_year, train only on earlier films and
+    predict that year. Compares a flat guess, the earlier budget + genre regression, and this model.
+    Log loss: lower is better. AUC: 0.5 = coin flip, 1.0 = perfect ranking."""
+    from sklearn.metrics import log_loss, roc_auc_score
+
+    contenders = {
+        "Flat guess (same odds for every film)": None,
+        "Budget + genre only (earlier model)": lambda: OutcomeModel(OUTCOME_BASE_FEATURES, use_forest=False),
+        "Current model (adds season, runtime, rating, sequel, source)": lambda: OutcomeModel(),
+    }
+    ys, preds = [], {name: [] for name in contenders}
+    for year in range(first_test_year, YEAR_MAX + 1):
+        train, test = films[films["year"] < year], films[films["year"] == year]
+        y_train = outcome_classes(train["roi"])
+        ys.append(outcome_classes(test["roi"]))
+        for name, make in contenders.items():
+            preds[name].append(np.tile(np.bincount(y_train, minlength=3) / len(y_train), (len(test), 1))
+                               if make is None else make().fit(train).predict_proba(test))
+    y = np.concatenate(ys)
+    rows = []
+    for name, p in preds.items():
+        p, flat = np.vstack(p), contenders[name] is None   # a flat guess ranks nothing: AUC is 0.5 by definition
+        rows.append({"Model": name, "Log loss": log_loss(y, p, labels=[0, 1, 2]),
+                     "Bust AUC": 0.5 if flat else roc_auc_score(y == 0, p[:, 0]),
+                     "Breakout AUC": 0.5 if flat else roc_auc_score(y == 2, p[:, 2])})
+    return pd.DataFrame(rows)
+
+
+def outcome_figure(probs: np.ndarray) -> go.Figure:
+    """Bar chart of the three outcome chances, fixed order, one color per outcome."""
+    fig = go.Figure(go.Bar(
+        x=OUTCOME_LABELS, y=probs, marker_color=OUTCOME_COLORS,
+        text=[f"{v:.0%}" for v in probs], textposition="outside", cliponaxis=False,
+        hovertemplate="%{x}: %{y:.1%}<extra></extra>",
+    ))
+    fig.update_layout(
+        yaxis=dict(range=[0, 1], tickformat=".0%", title="Chance"), xaxis=dict(title=None),
+        margin=dict(t=20, b=10), height=380, showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+    )
+    fig.update_yaxes(gridcolor="rgba(128,128,128,0.25)")
+    return fig
+
+
+# ---------------------------------------------------------------- Q2: studio budget planner (TH)
+# A studio splits its annual budget across film TYPES (strategies such as "low-budget horror"),
+# not individual films. Each type's range of outcomes comes from the real 2010-2018 films that fit
+# it: a simulated year draws each planned film's gross / budget from those films at random.
+# Running the year thousands of times shows the slate's typical year, bad year and good year.
+# Films are treated as independent, so a slate looks safer than it would in a bad industry year.
+PLANNER_TYPES = {   # name -> (what it means, which films count). Budgets in millions.
+    "Low-budget horror": ("Horror, up to $15M", lambda f, b: (f["Horror"] == 1) & (b <= 15)),
+    "Indie drama": ("Drama (not horror), up to $15M",
+                    lambda f, b: (f["Drama"] == 1) & (f["Horror"] == 0) & (b <= 15)),
+    "Low-budget comedy": ("Live-action comedy, up to $25M",
+                          lambda f, b: (f["Comedy"] == 1) & (f["Animation"] == 0) & (b <= 25)),
+    "Mid-budget drama": ("Drama, $15-60M", lambda f, b: (f["Drama"] == 1) & b.between(15, 60)),
+    "Mid-budget thriller": ("Thriller or crime (not horror), $15-60M",
+                            lambda f, b: (f["Thriller"].eq(1) | f["Crime"].eq(1)) & (f["Horror"] == 0)
+                            & b.between(15, 60)),
+    "Mid-budget comedy": ("Live-action comedy, $25-80M",
+                          lambda f, b: (f["Comedy"] == 1) & (f["Animation"] == 0) & b.between(25, 80)),
+    "Mid-budget action": ("Action, $30-100M", lambda f, b: (f["Action"] == 1) & b.between(30, 100)),
+    "Animated family film": ("Animation, $50M or more", lambda f, b: (f["Animation"] == 1) & (b >= 50)),
+    "Original blockbuster": ("Not a sequel or franchise film, $100M or more",
+                             lambda f, b: ~f["franchise_film"] & (b >= 100)),
+    "Franchise blockbuster": ("Sequel or franchise film, $100M or more",
+                              lambda f, b: f["franchise_film"] & (b >= 100)),
+}
+PLANNER_RISK_LEVELS = {   # risk level -> (what it optimizes, plain-English goal)
+    "Conservative": ("safe", "the **lowest chance of losing money**"),
+    "Balanced": ("typical_year", "the best **typical year** (the median year)"),
+    "Aggressive": ("good_year", "the best **good year** (the best 1 in 10 years)"),
+}
+PLANNER_MAX_PER_TYPE = 10   # most films of one type the app can simulate
+PLANNER_BREAKEVEN = {   # label -> gross needed per $1 of production budget to break even
+    "1x budget (our bust line)": 1.0,
+    "2.5x budget (adds marketing and the theaters' cut)": 2.5,
+}
+PLANNER_SIMS = 4000
+
+
+def planner_types(films: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+    """One row per film type: its typical cost and how its real films did, plus each type's
+    gross / budget multiples (the outcomes a simulated year draws from).
+    A film can fit more than one type, just as it counts toward several genres."""
+    f = films.copy()
+    f["franchise_film"] = f["is_sequel"].eq(True) | f["franchise"].notna()
+    millions = f["production_budget"] / 1e6
+    multiple = f["worldwide_gross"] / f["production_budget"]
+    rows, multiples = [], {}
+    for name, (meaning, rule) in PLANNER_TYPES.items():
+        fit = rule(f, millions)
+        m = multiple[fit].to_numpy(float)
+        multiples[name] = m
+        rows.append({"Film type": name, "What counts": meaning, "Films": int(fit.sum()),
+                     "Cost": float(f.loc[fit, "production_budget"].median()),
+                     "Typical return": float(np.median(m)), "Bust": float((m < 1).mean()),
+                     "Breakout": float((m >= OUTCOME_BREAKOUT_ROI + 1).mean())})
+    return pd.DataFrame(rows), multiples
+
+
+def planner_draws(multiples: dict[str, np.ndarray], max_per_type: int = PLANNER_MAX_PER_TYPE,
+                  sims: int = PLANNER_SIMS, seed: int = 0) -> np.ndarray:
+    """Simulated outcomes, shape (types, sims, max_per_type + 1): entry [t, s, k] is the total
+    gross / budget of k films of type t in simulated year s (k = 0 gives 0). Every slate is scored
+    on the same simulated years, so differences between slates aren't luck of the draw."""
+    rng = np.random.default_rng(seed)
+    out = np.zeros((len(multiples), sims, max_per_type + 1))
+    for t, m in enumerate(multiples.values()):
+        out[t, :, 1:] = rng.choice(m, size=(sims, max_per_type)).cumsum(axis=1)
+    return out
+
+
+def slate_returns(slates: np.ndarray, costs: np.ndarray, draws: np.ndarray, budget: float) -> np.ndarray:
+    """Return on the annual budget for each slate in each simulated year, shape (sims, slates):
+    (box office gross + any unspent money) / budget. Unspent money is simply kept, so leaving part
+    of the budget unused isn't rewarded. A slate over budget is measured against what it spent.
+    slates is (slates, types): how many films of each type."""
+    slates = np.atleast_2d(slates)
+    gross = sum(costs[t] * draws[t][:, slates[:, t]] for t in range(len(costs)))
+    spent = slates @ costs
+    return (gross + np.maximum(budget - spent, 0)) / np.maximum(budget, spent)
+
+
+def slate_summary(returns: np.ndarray, breakeven: float = 1.0) -> dict:
+    """Typical, bad and good year for one slate's simulated returns, and the chance of losing money."""
+    return {"typical_year": float(np.median(returns)), "bad_year": float(np.quantile(returns, 0.1)),
+            "good_year": float(np.quantile(returns, 0.9)), "lose_money": float((returns < breakeven).mean())}
+
+
+def candidate_slates(costs: np.ndarray, budget: float, max_per_type: int, max_films: int,
+                     n: int = 3000, seed: int = 1) -> np.ndarray:
+    """Random slates that use up the budget: add a random affordable film type until nothing else fits
+    (or the slate hits max_films). Returns the distinct slates, shape (slates, types)."""
+    rng = np.random.default_rng(seed)
+    slates = np.zeros((n, len(costs)), dtype=int)
+    for i in range(n):
+        left = budget
+        while slates[i].sum() < max_films:
+            fits = np.flatnonzero((costs <= left) & (slates[i] < max_per_type))
+            if fits.size == 0:
+                break
+            t = rng.choice(fits)
+            slates[i, t] += 1
+            left -= costs[t]
+    return np.unique(slates[slates.sum(axis=1) > 0], axis=0)
+
+
+def recommend_slates(costs: np.ndarray, draws: np.ndarray, budget: float, max_per_type: int,
+                     max_films: int, breakeven: float = 1.0) -> dict[str, np.ndarray] | None:
+    """The best candidate slate for each risk level (see PLANNER_RISK_LEVELS). Ties go to the slate
+    with the better typical year. None if no film type is affordable."""
+    slates = candidate_slates(costs, budget, max_per_type, max_films)
+    if len(slates) == 0:
+        return None
+    returns = slate_returns(slates, costs, draws, budget)
+    typical = np.median(returns, axis=0)
+    goals = {"safe": -(returns < breakeven).mean(axis=0), "typical_year": typical,
+             "good_year": np.quantile(returns, 0.9, axis=0)}
+    return {risk: slates[np.lexsort((typical, goals[key]))[-1]]
+            for risk, (key, _) in PLANNER_RISK_LEVELS.items()}
+
+
+def slate_figure(returns: np.ndarray, breakeven: float, compare: np.ndarray | None = None) -> go.Figure:
+    """Histogram of one slate's simulated years (gross / money spent), with the break-even line.
+    compare (optional) is drawn behind it as an outline, e.g. the recommended slate."""
+    cap = float(np.quantile(returns if compare is None else np.concatenate([returns, compare]), 0.99))
+    bins = dict(start=0, end=cap, size=cap / 60)
+    fig = go.Figure()
+    if compare is not None:
+        fig.add_histogram(x=np.clip(compare, 0, cap), xbins=bins, name="Recommended slate",
+                          marker=dict(color="rgba(0,0,0,0)", line=dict(color=REF_COLOR, width=1.5)),
+                          histnorm="percent", hovertemplate="%{y:.1f}% of years<extra>Recommended</extra>")
+    fig.add_histogram(x=np.clip(returns, 0, cap), xbins=bins, name="Your slate", histnorm="percent",
+                      marker_color=OUTCOME_COLORS[2], opacity=0.85,
+                      hovertemplate="Return %{x:.1f}x: %{y:.1f}% of years<extra></extra>")
+    fig.add_vline(x=breakeven, line=dict(color=OUTCOME_COLORS[0], dash="dash", width=2),
+                  annotation_text=f"Break even ({breakeven:g}x)", annotation_position="top right")
+    fig.update_layout(
+        barmode="overlay", height=380, margin=dict(t=30, b=10),
+        xaxis=dict(title="Return on the annual budget in a simulated year", ticksuffix="x"),
+        yaxis=dict(title="Share of simulated years", ticksuffix="%"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        showlegend=compare is not None, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+    )
+    fig.update_yaxes(gridcolor="rgba(128,128,128,0.25)")
     return fig
