@@ -138,7 +138,8 @@ tab_low_budget_breakouts = tab_release_month = tab_genre_count = tab_timing
 with tab_predictor:
     st.subheader("Movie outcome predictor")
     st.markdown(
-        "Describe a movie idea and see the odds that it **busts** (loses money), lands in the "
+        f"Describe a movie idea and see the odds that it **busts** (loses money: grosses less than "
+        f"{BREAKEVEN_MULTIPLE:g}x its budget, once marketing and the theaters' cut are counted), lands in the "
         "**middle**, or is a **breakout** (grosses 6x its budget or more)."
     )
     outcome_file = Path(__file__).parent / "data" / "movie_roi_tmdb.csv"
@@ -255,7 +256,7 @@ with tab_planner:
                     "Typical return": st.column_config.NumberColumn(format="%.1fx",
                                                                     help="Median worldwide gross / budget."),
                     "Bust": st.column_config.NumberColumn("Bust rate", format="%.0f%%",
-                                                          help="Share that grossed less than their budget."),
+                                                          help=f"Share that grossed less than {BREAKEVEN_MULTIPLE:g}x their budget."),
                     "Breakout": st.column_config.NumberColumn("Breakout rate", format="%.0f%%",
                                                               help="Share that grossed 6x their budget or more."),
                     "Films": st.column_config.NumberColumn("Real films (2010-18)", format="%d"),
@@ -474,7 +475,9 @@ with tab_low_budget_breakouts:
                   help=f"{s['breakouts']} of {s['films']} grossed at least {multiple}x their budget.")
         m3.metric("Typical return", f"{s['median_multiple']:.1f}x budget",
                   help="Median worldwide gross / budget.")
-        m4.metric("Lost money", f"{s['lost_money']:.0%}", help="Share that grossed less than their budget.")
+        m4.metric("Lost money", f"{s['lost_money']:.0%}",
+                  help=f"Share that grossed less than {BREAKEVEN_MULTIPLE:g}x their budget (the break-even "
+                       "point once marketing and the theaters' cut are counted).")
         if s["films"] < 10:
             st.caption(f"Only {s['films']} films match, so these rates are not reliable.")
  
@@ -507,7 +510,8 @@ with tab_release_month:
                                 help="A film counts toward every genre it is tagged with.")
     measure = r2.radio("Measure", list(SEASON_MEASURES), horizontal=True,
                        help="Typical return = median worldwide gross / budget. "
-                            "Hit rate = share of films that grossed more than their budget.")
+                            f"Hit rate = share of films that broke even (grossed {BREAKEVEN_MULTIPLE:g}x their "
+                            "budget or more, to cover marketing and the theaters' cut).")
  
     films = season_films(data, season_genre)
     if films.empty:
@@ -515,7 +519,8 @@ with tab_release_month:
     else:
         months = season_table(films)
         col = SEASON_MEASURES[measure]
-        baseline = films["multiple"].median() if col == "median_multiple" else (films["multiple"] >= 1).mean()
+        baseline = (films["multiple"].median() if col == "median_multiple"
+                    else (films["multiple"] >= BREAKEVEN_MULTIPLE).mean())
         if col == "hit_rate":
             fmt, vs_year = (lambda v: f"{v:.0%}"), (lambda v: f"{(v - baseline) * 100:+.0f} pts vs. all year")
         else:
