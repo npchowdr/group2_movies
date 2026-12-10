@@ -27,12 +27,42 @@ PALETTE = [
 ]
  
 REF_COLOR = "#888888"
- 
- 
+
+# Break-even, used everywhere in the app: the worldwide gross a film needs per $1 of production
+# budget to actually make money. Production budget leaves out marketing (often as much again),
+# and theaters keep about half the box office, so 2.5x is the usual rule of thumb (ROI 1.5).
+BREAKEVEN_MULTIPLE = 2.5
+BREAKEVEN_ROI = BREAKEVEN_MULTIPLE - 1
+
+
 # ---------------------------------------------------------------- data
+class DataError(ValueError):
+    """A data file that is missing, unreadable, or lacks columns the app needs."""
+
+
+BASE_COLUMNS = ["movie", "year", "month", "production_budget", "worldwide_gross", "roi",
+                "no_reported_box_office"] + GENRES
+OUTCOME_COLUMNS = BASE_COLUMNS + ["runtime", "us_certification", "is_sequel", "franchise"]
+
+
+def read_movies(source, required: list[str] = BASE_COLUMNS) -> pd.DataFrame:
+    """Read a movie CSV, raising DataError with a plain message if it can't be used."""
+    try:
+        df = pd.read_csv(source)
+    except FileNotFoundError:
+        raise DataError(f"Couldn't find the data file: {source}") from None
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as e:
+        raise DataError(f"Couldn't read the data file as a CSV ({type(e).__name__}).") from None
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise DataError(f"The data file is missing {len(missing)} column(s) the app needs: "
+                        + ", ".join(missing[:5]) + ("..." if len(missing) > 5 else ""))
+    return df
+
+
 def load_data(source) -> pd.DataFrame:
     """Read the CSV and keep 2010-2018 films with a positive budget."""
-    df = pd.read_csv(source)
+    df = read_movies(source)
     df = df[df["year"].between(YEAR_MIN, YEAR_MAX)].copy()
     df = df[df["production_budget"] > 0]
     return df
@@ -166,8 +196,9 @@ def extremes_figure(subset: pd.DataFrame, biggest: pd.Series, worst: pd.Series, 
         hovertemplate=(f"<b>{worst['movie']}</b><br>Budget: ${worst['production_budget']:,.0f}"
                        f"<br>ROI: {worst['roi']:.2f}<extra></extra>"),
     ))
-    fig.add_hline(y=0, line_dash="dash", line_color="black",
-                  annotation_text="break-even", annotation_position="bottom right")
+    fig.add_hline(y=BREAKEVEN_ROI, line_dash="dash", line_color="black",
+                  annotation_text=f"break-even (ROI {BREAKEVEN_ROI:g} = {BREAKEVEN_MULTIPLE:g}x budget)",
+                  annotation_position="bottom right")
     fig.update_layout(height=520, margin=dict(l=10, r=10, t=20, b=10), showlegend=True)
     return fig
  
@@ -358,7 +389,7 @@ def breakout_summary(tagged: pd.DataFrame) -> dict:
         "rate": sel["breakout"].mean() if len(sel) else np.nan,
         "rest_rate": rest["breakout"].mean() if len(rest) else np.nan,
         "median_multiple": sel["multiple"].median() if len(sel) else np.nan,
-        "lost_money": (sel["multiple"] < 1).mean() if len(sel) else np.nan,
+        "lost_money": (sel["multiple"] < BREAKEVEN_MULTIPLE).mean() if len(sel) else np.nan,
     }
  
  
@@ -388,12 +419,12 @@ def breakout_figure(df: pd.DataFrame, max_budget: float = 9e6, genre: str = ALL_
  
     # Reference lines: break-even, the breakout line, and the budget cap
     x = np.array([2e4, 5e8])
-    lines = [(x, x, REF_COLOR, "dash"), (x, x * multiple, orange, "dash"),
+    lines = [(x, x * BREAKEVEN_MULTIPLE, REF_COLOR, "dash"), (x, x * multiple, orange, "dash"),
              ([max_budget, max_budget], [1e3, 4e9], REF_COLOR, "dot")]
     for lx, ly, color, dash in lines:
         fig.add_trace(go.Scatter(x=lx, y=ly, mode="lines", line=dict(color=color, width=1, dash=dash),
                                  hoverinfo="skip", showlegend=False))
-    labels = [(5e8, 5e8 * 0.5, "break-even", "right"), (2e4, 2e4 * multiple * 2, f"{multiple}x budget", "left"),
+    labels = [(5e8, 5e8 * BREAKEVEN_MULTIPLE * 0.5, f"break-even ({BREAKEVEN_MULTIPLE:g}x)", "right"), (2e4, 2e4 * multiple * 2, f"{multiple}x budget", "left"),
               (max_budget, 4e9, f" budget cap {fmt_money(max_budget)}", "left")]
     for lx, ly, text, anchor in labels:
         fig.add_annotation(x=np.log10(lx), y=np.log10(ly), text=text, showarrow=False,
@@ -760,7 +791,7 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 SEASON_MIN_FILMS = 5   # months with fewer films than this are grayed out as unreliable
 SEASON_MEASURES = {
     "Typical return": "median_multiple",   # median worldwide gross / budget
-    "Hit rate": "hit_rate",                # share of films that grossed more than their budget
+    "Hit rate": "hit_rate",                # share of films that broke even (grossed 2.5x budget or more)
 }
  
  
@@ -782,7 +813,7 @@ def season_table(films: pd.DataFrame) -> pd.DataFrame:
         rows.append({
             "month": name, "films": len(sub),
             "median_multiple": sub["multiple"].median() if len(sub) else np.nan,
-            "hit_rate": (sub["multiple"] >= 1).mean() if len(sub) else np.nan,
+            "hit_rate": (sub["multiple"] >= BREAKEVEN_MULTIPLE).mean() if len(sub) else np.nan,
             "top_film": f"{top['movie']} ({top['multiple']:.1f}x)" if top is not None else "",
         })
     table = pd.DataFrame(rows)
@@ -892,7 +923,8 @@ def genre_count_figure(table: pd.DataFrame, measure: str, primary: str) -> go.Fi
 # studio knows BEFORE release. Two simple models are averaged: a logistic regression (steady,
 # easy to explain) and a random forest (catches combinations the regression can't).
 # Tested on films it never saw (rolling forward through 2014-2018), this beats the earlier
-# budget + genre model: bust AUC 0.73 vs 0.69, and better-calibrated probabilities.
+# budget + genre model: bust AUC 0.70 vs 0.65, breakout AUC 0.69 vs 0.64, and lower log loss
+# (0.92 vs 0.96). Bust = grossed under 2.5x budget (BREAKEVEN_MULTIPLE).
 OUTCOME_LABELS = ["Bust", "Middle", "Breakout"]
 OUTCOME_COLORS = ["#c4501b", "#d49a14", "#0b86a6"]   # burnt orange, mustard gold, peacock teal
 OUTCOME_BREAKOUT_ROI = 5.0                           # breakout = grossed 6x its budget or more
@@ -912,7 +944,7 @@ OUTCOME_FEATURES = (OUTCOME_BASE_FEATURES + ["holiday", "summer", "fall", "runti
  
 def load_outcome_films(source) -> pd.DataFrame:
     """2010-2018 films from the TMDB-enriched file that have a budget and a usable ROI."""
-    films = pd.read_csv(source)
+    films = read_movies(source, OUTCOME_COLUMNS + list(OUTCOME_SOURCES.values()))
     films = films[films["year"].between(YEAR_MIN, YEAR_MAX) & (films["production_budget"] > 0)]
     films = films.dropna(subset=["roi"]).copy()   # drops films with no reported box office
     films[GENRES] = films[GENRES].fillna(0).astype(int)
@@ -939,10 +971,11 @@ def outcome_features(films: pd.DataFrame, runtime_fill: float) -> pd.DataFrame:
  
  
 def outcome_classes(roi: pd.Series) -> np.ndarray:
-    """0 = bust (ROI < 0), 1 = middle (0 <= ROI < 5), 2 = breakout (ROI >= 5)."""
-    return np.select([roi < 0, roi < OUTCOME_BREAKOUT_ROI], [0, 1], default=2)
- 
- 
+    """0 = bust (didn't break even: ROI < 1.5, i.e. gross under 2.5x budget),
+    1 = middle (1.5 <= ROI < 5), 2 = breakout (ROI >= 5)."""
+    return np.select([roi < BREAKEVEN_ROI, roi < OUTCOME_BREAKOUT_ROI], [0, 1], default=2)
+
+
 class OutcomeModel:
     """Average of a logistic regression and a random forest, predicting [bust, middle, breakout].
     The regression is scaled and shrunk (C=0.03) so ~35 inputs on ~1,450 films don't overfit;
@@ -1099,7 +1132,8 @@ def outcome_figure(probs: np.ndarray) -> go.Figure:
 # not individual films. Each type's range of outcomes comes from the real 2010-2018 films that fit
 # it: a simulated year draws each planned film's gross / budget from those films at random.
 # Running the year thousands of times shows the slate's typical year, bad year and good year.
-# Films are treated as independent, so a slate looks safer than it would in a bad industry year.
+# Films don't succeed independently: some years are better for the whole industry. So each simulated
+# year also picks a "market" factor from a real 2010-2018 year and applies it to every film in it.
 PLANNER_TYPES = {   # name -> (what it means, which films count). Budgets in millions.
     "Low-budget horror": ("Horror, up to $15M", lambda f, b: (f["Horror"] == 1) & (b <= 15)),
     "Indie drama": ("Drama (not horror), up to $15M",
@@ -1125,42 +1159,58 @@ PLANNER_RISK_LEVELS = {   # risk level -> (what it optimizes, plain-English goal
     "Aggressive": ("good_year", "the best **good year** (the best 1 in 10 years)"),
 }
 PLANNER_MAX_PER_TYPE = 10   # most films of one type the app can simulate
-PLANNER_BREAKEVEN = {   # label -> gross needed per $1 of production budget to break even
-    "1x budget (our bust line)": 1.0,
-    "2.5x budget (adds marketing and the theaters' cut)": 2.5,
-}
+PLANNER_BREAKEVEN = BREAKEVEN_MULTIPLE
 PLANNER_SIMS = 4000
+PLANNER_MARKET = {   # label -> how strongly the industry-wide good / bad year is applied
+    "As in 2010-2018": 1.0,
+    "Twice as strong": 2.0,
+    "Off (every film independent)": 0.0,
+}
+
+
+def market_factors(films: pd.DataFrame) -> pd.Series:
+    """How good each release year was for the whole industry: that year's median gross / budget
+    divided by the median over all years (0.82 = the typical film did 18% worse than usual)."""
+    multiple = films["worldwide_gross"] / films["production_budget"]
+    return multiple.groupby(films["year"]).median() / multiple.median()
 
 
 def planner_types(films: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
     """One row per film type: its typical cost and how its real films did, plus each type's
     gross / budget multiples (the outcomes a simulated year draws from).
+    The multiples are divided by their release year's market factor, so a simulated year can apply
+    its own market factor without counting a real year's luck twice. The table shows the raw numbers.
     A film can fit more than one type, just as it counts toward several genres."""
     f = films.copy()
     f["franchise_film"] = f["is_sequel"].eq(True) | f["franchise"].notna()
     millions = f["production_budget"] / 1e6
     multiple = f["worldwide_gross"] / f["production_budget"]
+    adjusted = multiple / f["year"].map(market_factors(f))
     rows, multiples = [], {}
     for name, (meaning, rule) in PLANNER_TYPES.items():
         fit = rule(f, millions)
         m = multiple[fit].to_numpy(float)
-        multiples[name] = m
+        multiples[name] = adjusted[fit].to_numpy(float)
         rows.append({"Film type": name, "What counts": meaning, "Films": int(fit.sum()),
                      "Cost": float(f.loc[fit, "production_budget"].median()),
-                     "Typical return": float(np.median(m)), "Bust": float((m < 1).mean()),
+                     "Typical return": float(np.median(m)), "Bust": float((m < BREAKEVEN_MULTIPLE).mean()),
                      "Breakout": float((m >= OUTCOME_BREAKOUT_ROI + 1).mean())})
     return pd.DataFrame(rows), multiples
 
 
-def planner_draws(multiples: dict[str, np.ndarray], max_per_type: int = PLANNER_MAX_PER_TYPE,
-                  sims: int = PLANNER_SIMS, seed: int = 0) -> np.ndarray:
+def planner_draws(multiples: dict[str, np.ndarray], factors: np.ndarray, strength: float = 1.0,
+                  max_per_type: int = PLANNER_MAX_PER_TYPE, sims: int = PLANNER_SIMS,
+                  seed: int = 0) -> np.ndarray:
     """Simulated outcomes, shape (types, sims, max_per_type + 1): entry [t, s, k] is the total
-    gross / budget of k films of type t in simulated year s (k = 0 gives 0). Every slate is scored
-    on the same simulated years, so differences between slates aren't luck of the draw."""
+    gross / budget of k films of type t in simulated year s (k = 0 gives 0). Each simulated year
+    picks one real year's market factor (raised to `strength`: 0 = off, 2 = twice as strong) and
+    applies it to every film that year. Every slate is scored on the same simulated years, so
+    differences between slates aren't luck of the draw."""
     rng = np.random.default_rng(seed)
-    out = np.zeros((len(multiples), sims, max_per_type + 1))
+    market = rng.choice(np.asarray(factors, float), size=sims) ** strength
+    out = np.zeros((len(multiples), sims, max_per_type + 1), dtype=np.float32)
     for t, m in enumerate(multiples.values()):
-        out[t, :, 1:] = rng.choice(m, size=(sims, max_per_type)).cumsum(axis=1)
+        out[t, :, 1:] = rng.choice(m, size=(sims, max_per_type)).cumsum(axis=1) * market[:, None]
     return out
 
 
@@ -1170,12 +1220,12 @@ def slate_returns(slates: np.ndarray, costs: np.ndarray, draws: np.ndarray, budg
     of the budget unused isn't rewarded. A slate over budget is measured against what it spent.
     slates is (slates, types): how many films of each type."""
     slates = np.atleast_2d(slates)
-    gross = sum(costs[t] * draws[t][:, slates[:, t]] for t in range(len(costs)))
+    gross = sum(float(costs[t]) * draws[t][:, slates[:, t]] for t in range(len(costs)))
     spent = slates @ costs
     return (gross + np.maximum(budget - spent, 0)) / np.maximum(budget, spent)
 
 
-def slate_summary(returns: np.ndarray, breakeven: float = 1.0) -> dict:
+def slate_summary(returns: np.ndarray, breakeven: float = PLANNER_BREAKEVEN) -> dict:
     """Typical, bad and good year for one slate's simulated returns, and the chance of losing money."""
     return {"typical_year": float(np.median(returns)), "bad_year": float(np.quantile(returns, 0.1)),
             "good_year": float(np.quantile(returns, 0.9)), "lose_money": float((returns < breakeven).mean())}
@@ -1187,29 +1237,28 @@ def candidate_slates(costs: np.ndarray, budget: float, max_per_type: int, max_fi
     (or the slate hits max_films). Returns the distinct slates, shape (slates, types)."""
     rng = np.random.default_rng(seed)
     slates = np.zeros((n, len(costs)), dtype=int)
-    for i in range(n):
-        left = budget
-        while slates[i].sum() < max_films:
-            fits = np.flatnonzero((costs <= left) & (slates[i] < max_per_type))
-            if fits.size == 0:
-                break
-            t = rng.choice(fits)
-            slates[i, t] += 1
-            left -= costs[t]
+    left = np.full(n, float(budget))
+    for _ in range(max_films):   # all n slates grow one film per step, side by side
+        fits = (costs[None, :] <= left[:, None]) & (slates < max_per_type)
+        growing = np.flatnonzero(fits.any(axis=1))
+        if growing.size == 0:
+            break
+        pick = np.where(fits, rng.random(fits.shape), -1.0).argmax(axis=1)   # a random type that fits
+        slates[growing, pick[growing]] += 1
+        left[growing] -= costs[pick[growing]]
     return np.unique(slates[slates.sum(axis=1) > 0], axis=0)
 
 
 def recommend_slates(costs: np.ndarray, draws: np.ndarray, budget: float, max_per_type: int,
-                     max_films: int, breakeven: float = 1.0) -> dict[str, np.ndarray] | None:
+                     max_films: int, breakeven: float = PLANNER_BREAKEVEN) -> dict[str, np.ndarray] | None:
     """The best candidate slate for each risk level (see PLANNER_RISK_LEVELS). Ties go to the slate
     with the better typical year. None if no film type is affordable."""
     slates = candidate_slates(costs, budget, max_per_type, max_films)
     if len(slates) == 0:
         return None
     returns = slate_returns(slates, costs, draws, budget)
-    typical = np.median(returns, axis=0)
-    goals = {"safe": -(returns < breakeven).mean(axis=0), "typical_year": typical,
-             "good_year": np.quantile(returns, 0.9, axis=0)}
+    typical, good = np.quantile(returns, [0.5, 0.9], axis=0)   # one pass for both
+    goals = {"safe": -(returns < breakeven).mean(axis=0), "typical_year": typical, "good_year": good}
     return {risk: slates[np.lexsort((typical, goals[key]))[-1]]
             for risk, (key, _) in PLANNER_RISK_LEVELS.items()}
 
