@@ -72,19 +72,12 @@ def signed_money(v: float) -> str:
     return ("+" if v >= 0 else "-") + fmt_money(abs(v))
  
 # ---------------------------------------------------------------- data source
-default_path = Path(__file__).parent / "movie_roi.csv"
-with st.sidebar:
-    st.header("Data")
-    uploaded = st.file_uploader("movie_roi.csv", type="csv",
-                                help="Only needed if the CSV isn't next to this script.")
-source = uploaded if uploaded is not None else (default_path if default_path.exists() else None)
-if source is None:
-    st.info("Upload **movie_roi.csv** in the sidebar to get started.")
-    st.stop()
+# The data ships with the app; there is no uploader, so visitors can't send files to the server.
+data_path = Path(__file__).parent / "movie_roi.csv"
 try:
-    df = cached_load(source)
+    df = cached_load(data_path)
 except DataError as e:
-    st.error(f"{e} Upload a copy of movie_roi.csv in the sidebar.")
+    st.error(f"{e} It should be in the same folder as app.py.")
     st.stop()
  
 # ---------------------------------------------------------------- controls
