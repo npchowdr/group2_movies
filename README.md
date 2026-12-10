@@ -1,4 +1,4 @@
-# Movie Budgets & ROI by Genre
+# Movie Investment Explorer
 
 A Streamlit app for exploring which kinds of movies pay off, which are risky, and how a studio could split a year's production budget, using 1,547 films released 2010-2018 (budgets, box office, and extra details from TMDB).
 
@@ -136,6 +136,75 @@ Budgets leave out marketing, and theaters keep about half of ticket sales, so a 
 - 97% English-language and 90% US-made, so results say little about foreign or limited releases.
 - Small groups (Western, Documentary, G, NC-17) have too few films to trust on their own.
 - Models learn from 2010-2018; 2022-2024 films did worse (median ROI 0.81 vs 1.24).
+
+## Ethical concerns
+
+The app is built to help someone decide where film money goes, and it is published publicly, so anyone
+can use it: students, aspiring filmmakers, small investors and studio staff. People who make funding
+decisions control jobs, careers and which stories get told. Many public users will also have less context
+than we do about what the numbers mean. So the app's mistakes and blind spots matter outside the app.
+The main risks fall into four groups.
+
+### 1. The data was not collected for this purpose
+
+- **Where it comes from.** Budgets and grosses come from The Numbers (via a public GitHub project), and
+  everything else comes from TMDB, where contributors enter the data. Neither source was built to
+  represent all films. They track films that got a theatrical release and attracted enough interest for
+  someone to record them.
+- **Who is missing.** The data is 97% English-language and 90% US-made. Films that never reached theaters
+  are missing completely, and 97 films with no reported box office are left out of the models. 89 of
+  those 97 cost $15M or less, so cheap films look safer than they are (survivorship bias).
+- **What types of movies have little data.** Documentaries, Westerns, non-English films, and G, NR and NC-17 films have too few
+  examples for reliable results (see issues #19 and #20).
+- **When it is from.** Everything is learned from 2010-2018. In 2022-2024 the median ROI fell from 1.24
+  to 0.81, so the app's success rates are probably too optimistic today (see issue #21).
+
+**Mitigation:** the README documents the sources, cleaning, coverage and limits, and filtered views gray
+out or warn about small groups. Because the README is not enough on its own for public users:
+- The app itself should say that it covers 2010-2018, mostly English-language US films that reached
+  theaters. This note should appear on the predictor and planner, not only in the README.
+- The predictor and planner should show a warning when a user picks a group with too little data.
+- Results should be reported by group and on 2022-2024 films.
+
+
+### 2. The models can push decisions toward the same kinds of films
+
+- **Self-reinforcing patterns.** The models reward what earned the most money in the past: franchises,
+  sequels, low-budget horror. If studios followed them, original, mid-budget, non-English and niche films
+  would get even less funding. That narrows what audiences see and who gets hired.
+- **A distorted planner.** The Budget planner currently fills the "most films of one type" limit with
+  low-budget horror in most settings. This partly comes from how it simulates films: a $100K hit's
+  417x return is applied to a $5M film. It does not show that horror is a better choice.
+- **Unequal accuracy.** The predictor ranks busts reasonably well overall (AUC 0.73), but it is weaker for
+  small and original films. Independent filmmakers are the users most likely to try the public app on
+  exactly those films.
+
+**Mitigation:** the predictor and planner say they use only pre-release information and treat their
+results as rough odds. The planner caps films per type and models good and bad industry years. Before
+release, the planner's scaling should be fixed so tiny budgets don't drive the recommendations. If that
+can't be done in time, the planner should be labelled as experimental. After release, accuracy should be
+reported by budget size and originality.
+
+### 3. The interface can look more certain than it is
+
+- **Precise-looking numbers.** A result like "Bust 23%" or a single "Recommended slate" can feel exact,
+  and people tend to trust a number from a computer more than it deserves (automation bias). The odds
+  come from about 1,450 films and change with small input changes. Public users who don't read the
+  captions or the README are the most likely to take them literally.
+- **Loaded labels.** Words like "bust", "worst-performing" and "cautionary tale" are attached to real,
+  named films. That can look like a judgement of the people who made them. In a public app, those
+  people can see it. Box office ROI ignores streaming, awards, cultural value, and whether a film was
+  ever meant to be a commercial hit.
+- **Hidden assumptions.** The 2.5x break-even line, the 6x breakout line and the four rating groups are
+  our choices. Different choices give different answers.
+
+**Mitigation:** captions explain each measure, break-even is shown on the charts, and the predictor shows
+base rates next to every prediction. Before release:
+- Replace "cautionary tale" and "bust" with neutral wording such as "lowest ROI" wherever a real film is
+  named.
+- Show ranges, not just single percentages.
+- Make the planner's result read as "one example slate", not "the recommended slate".
+
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
 
