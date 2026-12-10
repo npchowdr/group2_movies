@@ -1,0 +1,3 @@
+# Always use the dark theme: the app's background image is dark, so the light theme made the text unreadable.
+[theme]
+base = "dark"

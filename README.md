@@ -48,6 +48,21 @@ See [Data description](#data-description) for what each file and column holds.
 - **Testing:** for each year from 2014 to 2018, the model trained only on earlier films and predicted that year. It ranked busts better than a budget-and-genre-only model (AUC 0.73 vs 0.69) and gave better probabilities than a flat guess (log loss 0.863 vs 0.971). Typical ROI missed by 3.21 on average, compared with 3.34 for always guessing the median.
 - **Limits:** these are rough odds, not predictions. The model doesn't use cast, director or marketing spend, and it only covers 2010-2018.
 
+
+## Algorithm description
+
+The app has three main algorithms: one that builds the dataset, one that predicts outcomes, and one that simulates a studio's year. The other tabs use summary statistics. The logic is in `apputil.py`, which has no Streamlit calls so it can be tested on its own.
+
+- **Matching films to TMDB (`tmdb_enrich.py`):** Each film is matched to The Movie Database by searching its title, then scoring each candidate: 50% title similarity, 20% release date, 20% vote count, 10% language. The best match is kept and labeled `exact`, `likely` or `check`. A film counts as a sequel only if earlier films in its franchise came out first, so the model doesn't learn from the future.
+
+- **Outcome predictor:** The chances of bust, middle and breakout are the average of two models: a logistic regression (scaled and shrunk so it doesn't overfit) and a random forest (300 trees). Typical ROI averages a Ridge regression and a random forest that predict log(gross / budget). Expected ROI is the outcome chances times each outcome's average ROI, with hits capped at +3,000%. It is tested by training on earlier years only and predicting each year from 2014 to 2018.
+
+- **Budget planner:** Ten film types are defined by rules, such as genre and budget range. For each type, the app simulates 4,000 years by drawing real gross / budget results from films of that type. It then builds about 3,000 random slates that fit the budget and picks the best one for each risk level: Conservative (fewest losing years), Balanced (best typical year) or Aggressive (best good year). Edited slates are scored the same way.
+
+- **Other tabs:** Budget curves use a Gaussian kernel density estimate. Risk & reward uses mean ROI, standard deviation and coefficient of variation by genre, plus quartile groups and Pearson correlation. Breakouts & timing uses gross / budget multiples, medians and hit rates, and grays out groups with fewer than 5 films.
+
+**Limits:** Predictions are rough odds, not forecasts.
+
 ## Data description
 
 ### Sources
