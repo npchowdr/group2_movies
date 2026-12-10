@@ -59,6 +59,24 @@ def planner_recommend(path: str, market_strength: float, budget: float, max_type
     return recommend_slates(costs, draws, budget, max_type, max_films, breakeven)
 
 
+RECENT_FILE = Path(__file__).parent / "data" / "recent_films_tmdb.csv"
+
+
+@st.cache_data
+def cached_recent_films(path: str):
+    """The 2022-2024 films, or None if the file is missing or broken (the app works without them)."""
+    try:
+        return load_outcome_films(path, (RECENT_MIN, RECENT_MAX))
+    except DataError:
+        return None
+
+
+@st.cache_data
+def held_out_bust_auc(path: str) -> float:
+    """The current model's bust AUC on 2014-2018 films it wasn't trained on (5 rolling fits, so cached)."""
+    return float(evaluate_outcome_model(cached_outcome_films(path))["Bust AUC"].iloc[-1])
+
+
 def tmdb_file_error(path) -> str | None:
     """None if the TMDB-enriched file loads, otherwise a message saying what's wrong with it."""
     try:
@@ -203,6 +221,30 @@ with tab_predictor:
             "and source material), so treat these as rough odds, not predictions. The typical ROI is the steadier "
             "number; the expected ROI swings with a few big hits."
         )
+
+        recent = cached_recent_films(str(RECENT_FILE))
+        if recent is not None:
+            check = recent_check(outcome_model, outcome_films, recent, held_out_bust_auc(str(outcome_file)))
+            old, new = check.columns
+            st.warning(
+                f"These odds come from films released {YEAR_MIN}–{YEAR_MAX}. Films from {RECENT_MIN}–{RECENT_MAX} "
+                f"have done worse: {check.loc['Bust rate', new]:.0%} busted, against "
+                f"{check.loc['Predicted bust rate', new]:.0%} predicted by the model, so read the bust chance "
+                "above as a lower bound."
+            )
+            with st.expander(f"How the model holds up on {RECENT_MIN}–{RECENT_MAX} films"):
+                shown = check.copy().astype(object)
+                for row in shown.index:
+                    shown.loc[row] = [("—" if pd.isna(v) else f"{v:.0%}" if "rate" in row
+                                       else f"{v:.2f}" if row != "Films" else f"{v:,.0f}") for v in check.loc[row]]
+                st.dataframe(shown, width="stretch")
+                st.caption(
+                    f"The model was trained only on {YEAR_MIN}–{YEAR_MAX} films and never saw the {len(recent)} "
+                    f"films from {RECENT_MIN}–{RECENT_MAX}. Bust AUC is how well it ranks busts (0.5 = coin flip); "
+                    f"the {YEAR_MIN}–{YEAR_MAX} value is from testing each year from 2014 on films it wasn't "
+                    "trained on. The newer films are the top-grossing ones TMDB lists, which leans toward hits, "
+                    "so the real drop is probably larger."
+                )
  
 # ===================== Studio budget planner (TH) =====================
 with tab_planner:
@@ -265,10 +307,14 @@ with tab_planner:
                         f"{PLANNER_RISK_LEVELS[plan_risk][1]}.")
 
             # Editable slate: starts at the recommendation, and resets when any setting above changes.
+            recent = cached_recent_films(str(RECENT_FILE))
+            recent_bust = (planner_types(recent)[0]["Bust"].to_numpy() * 100 if recent is not None
+                           else np.full(len(film_types), np.nan))
             editor = film_types.assign(**{"Cost": film_types["Cost"] / 1e6, "Bust": film_types["Bust"] * 100,
+                                          "Recent bust": recent_bust,
                                           "Breakout": film_types["Breakout"] * 100, "Films planned": recs[plan_risk]})
             editor = editor[["Film type", "Films planned", "What counts", "Cost", "Typical return",
-                             "Bust", "Breakout", "Films"]]
+                             "Bust", "Recent bust", "Breakout", "Films"]]
             edited = st.data_editor(
                 editor, hide_index=True, width="stretch",
                 key=f"plan_editor_{plan_budget}_{plan_risk}_{plan_max_type}_{plan_max_films}_{plan_breakeven}"
@@ -282,8 +328,13 @@ with tab_planner:
                                                           help="Median budget of real films of this type."),
                     "Typical return": st.column_config.NumberColumn(format="%.1fx",
                                                                     help="Median worldwide gross / budget."),
-                    "Bust": st.column_config.NumberColumn("Bust rate", format="%.0f%%",
+                    "Bust": st.column_config.NumberColumn("Bust rate (2010-18)", format="%.0f%%",
                                                           help=f"Share that grossed less than {BREAKEVEN_MULTIPLE:g}x their budget."),
+                    "Recent bust": st.column_config.NumberColumn(
+                        f"Bust rate ({RECENT_MIN % 100}-{RECENT_MAX % 100})", format="%.0f%%",
+                        help=f"The same rate for {RECENT_MIN}–{RECENT_MAX} films of this type. The simulation "
+                             f"doesn't use these; compare them with the {YEAR_MIN}–{YEAR_MAX} rate to see "
+                             "which types have changed."),
                     "Breakout": st.column_config.NumberColumn("Breakout rate", format="%.0f%%",
                                                               help="Share that grossed 6x their budget or more."),
                     "Films": st.column_config.NumberColumn("Real films (2010-18)", format="%d"),
@@ -362,7 +413,9 @@ with tab_planner:
                 "applying one real year's industry-wide swing to all of them. Limits: our nine years had no "
                 "truly bad year for the industry (the worst was 18% below normal), so even with swings on, a "
                 "big slate may look safer than it is; and the films in our data are ones with a reported box "
-                "office, so quiet flops are under-counted."
+                "office, so quiet flops are under-counted. Most film types busted more often in "
+                f"{RECENT_MIN}–{RECENT_MAX} than in {YEAR_MIN}–{YEAR_MAX} (see the bust rate columns), so "
+                "today's odds are likely worse than these simulated years."
             )
 
 # ======================= Budget distribution =======================

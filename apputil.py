@@ -14,6 +14,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
  
 YEAR_MIN, YEAR_MAX = 2010, 2018  # years with a meaningful sample (~120-200 films each)
+RECENT_MIN, RECENT_MAX = 2022, 2024  # newer films, used only to check whether the 2010s patterns still hold
 GENRES = [
     "Action", "Adventure", "Animation", "Comedy", "Crime", "Documentary", "Drama",
     "Family", "Fantasy", "History", "Horror", "Music", "Mystery", "Romance",
@@ -951,10 +952,11 @@ OUTCOME_FEATURES = (OUTCOME_BASE_FEATURES + ["holiday", "summer", "fall", "runti
                     + list(OUTCOME_SOURCES.values()))
  
  
-def load_outcome_films(source) -> pd.DataFrame:
-    """2010-2018 films from the TMDB-enriched file that have a budget and a usable ROI."""
+def load_outcome_films(source, years: tuple[int, int] = (YEAR_MIN, YEAR_MAX)) -> pd.DataFrame:
+    """Films from a TMDB-enriched file released in `years` (2010-2018 by default) that have a
+    budget and a usable ROI."""
     films = read_movies(source, OUTCOME_COLUMNS + list(OUTCOME_SOURCES.values()))
-    films = films[films["year"].between(YEAR_MIN, YEAR_MAX) & (films["production_budget"] > 0)]
+    films = films[films["year"].between(*years) & (films["production_budget"] > 0)]
     films = films.dropna(subset=["roi"]).copy()   # drops films with no reported box office
     films[GENRES] = films[GENRES].fillna(0).astype(int)
     return films
@@ -1065,6 +1067,27 @@ def outcome_base_rates(films: pd.DataFrame) -> np.ndarray:
     """Share of all films that busted / landed in the middle / broke out (for reference)."""
     classes = outcome_classes(films["roi"])
     return np.bincount(classes, minlength=3) / len(classes)
+
+
+def recent_check(model: OutcomeModel, films: pd.DataFrame, recent: pd.DataFrame,
+                 older_auc: float = np.nan) -> pd.DataFrame:
+    """How the 2010-2018 patterns hold up on newer films the model never saw: median ROI, actual vs.
+    predicted bust and breakout rates, and how well the model ranks busts (AUC, 0.5 = coin flip).
+    Predicted rates on the training films match by design. older_auc is the held-out 2014-2018
+    score from evaluate_outcome_model (the model's own training films would flatter it)."""
+    from sklearn.metrics import roc_auc_score
+
+    rows = {}
+    for label, f in {f"{YEAR_MIN}-{YEAR_MAX} (trained on)": films,
+                     f"{RECENT_MIN}-{RECENT_MAX} (never seen)": recent}.items():
+        probs = model.predict_proba(f)
+        actual, pred = outcome_base_rates(f), probs.mean(axis=0)
+        rows[label] = {"Films": len(f), "Median ROI": f["roi"].median(),
+                       "Bust rate": actual[0], "Predicted bust rate": pred[0],
+                       "Breakout rate": actual[2], "Predicted breakout rate": pred[2],
+                       "Bust AUC": older_auc if f is films
+                       else roc_auc_score(outcome_classes(f["roi"]) == 0, probs[:, 0])}
+    return pd.DataFrame(rows)
  
  
 def evaluate_outcome_model(films: pd.DataFrame, first_test_year: int = 2014) -> pd.DataFrame:
