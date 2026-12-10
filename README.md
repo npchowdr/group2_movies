@@ -123,3 +123,18 @@ Budgets leave out marketing, and theaters keep about half of ticket sales, so a 
 - Models learn from 2010-2018; 2022-2024 films did worse (median ROI 0.81 vs 1.24).
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+
+## Tools Used
+
+## Tools Used
+
+- **Python** – Used as the main programming language for data processing, analysis, machine learning, and application development.
+- **Streamlit** – Used to build the interactive web application and display predictions, filters, metrics, and visualizations.
+- **Pandas** – Used for loading, cleaning, filtering, transforming, and analyzing the movie datasets.
+- **NumPy** – Used for numerical calculations and array-based operations throughout the analysis.
+- **Plotly** – Used to create interactive charts and visualizations for the Streamlit application.
+- **scikit-learn** – Used to build and evaluate machine-learning models such as Logistic Regression, Random Forest, and Ridge Regression.
+- **TMDB API** – Used to enrich the movie dataset with additional information such as runtime, certification, franchise information, and other movie-related metadata.
+- **Requests** – Used to retrieve movie information from the TMDB API during the data-enrichment process.
+- **Git and GitHub** – Used for version control, branch management, pull requests, issue tracking, and team collaboration.
