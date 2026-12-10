@@ -1,0 +1,3 @@
+# Always use the dark theme. Background image is dark, light theme made the text unreadable.
+[theme]
+base = "dark"
