@@ -59,6 +59,15 @@ def planner_recommend(path: str, market_strength: float, budget: float, max_type
     return recommend_slates(costs, draws, budget, max_type, max_films, breakeven)
 
 
+def tmdb_file_error(path) -> str | None:
+    """None if the TMDB-enriched file loads, otherwise a message saying what's wrong with it."""
+    try:
+        cached_outcome_films(path)
+    except DataError as e:
+        return f"{e} It should be data/movie_roi_tmdb.csv, next to this script."
+    return None
+
+
 def signed_money(v: float) -> str:
     return ("+" if v >= 0 else "-") + fmt_money(abs(v))
  
@@ -72,7 +81,11 @@ source = uploaded if uploaded is not None else (default_path if default_path.exi
 if source is None:
     st.info("Upload **movie_roi.csv** in the sidebar to get started.")
     st.stop()
-df = cached_load(source)
+try:
+    df = cached_load(source)
+except DataError as e:
+    st.error(f"{e} Upload a copy of movie_roi.csv in the sidebar.")
+    st.stop()
  
 # ---------------------------------------------------------------- controls
 with st.sidebar:
@@ -143,8 +156,9 @@ with tab_predictor:
         "**middle**, or is a **breakout** (grosses 6x its budget or more)."
     )
     outcome_file = Path(__file__).parent / "data" / "movie_roi_tmdb.csv"
-    if not outcome_file.exists():
-        st.info("The predictor needs **data/movie_roi_tmdb.csv** (the TMDB-enriched file) next to this script.")
+    outcome_error = tmdb_file_error(outcome_file)
+    if outcome_error:
+        st.error(f"The predictor can't load its data. {outcome_error}")
     else:
         # Trained on every 2010-2018 film, so the sidebar filters don't change the model.
         outcome_films = cached_outcome_films(outcome_file)
@@ -203,8 +217,9 @@ with tab_planner:
         "of each type in the table to try your own."
     )
     planner_file = Path(__file__).parent / "data" / "movie_roi_tmdb.csv"
-    if not planner_file.exists():
-        st.info("The planner needs **data/movie_roi_tmdb.csv** (the TMDB-enriched file) next to this script.")
+    planner_error = tmdb_file_error(planner_file)
+    if planner_error:
+        st.error(f"The planner can't load its data. {planner_error}")
     else:
         # Uses every 2010-2018 film with reported box office, so the sidebar filters don't change it.
         p1, p2, p3 = st.columns([1.2, 1, 1.2])

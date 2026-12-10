@@ -36,9 +36,33 @@ BREAKEVEN_ROI = BREAKEVEN_MULTIPLE - 1
 
 
 # ---------------------------------------------------------------- data
+class DataError(ValueError):
+    """A data file that is missing, unreadable, or lacks columns the app needs."""
+
+
+BASE_COLUMNS = ["movie", "year", "month", "production_budget", "worldwide_gross", "roi",
+                "no_reported_box_office"] + GENRES
+OUTCOME_COLUMNS = BASE_COLUMNS + ["runtime", "us_certification", "is_sequel", "franchise"]
+
+
+def read_movies(source, required: list[str] = BASE_COLUMNS) -> pd.DataFrame:
+    """Read a movie CSV, raising DataError with a plain message if it can't be used."""
+    try:
+        df = pd.read_csv(source)
+    except FileNotFoundError:
+        raise DataError(f"Couldn't find the data file: {source}") from None
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as e:
+        raise DataError(f"Couldn't read the data file as a CSV ({type(e).__name__}).") from None
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise DataError(f"The data file is missing {len(missing)} column(s) the app needs: "
+                        + ", ".join(missing[:5]) + ("..." if len(missing) > 5 else ""))
+    return df
+
+
 def load_data(source) -> pd.DataFrame:
     """Read the CSV and keep 2010-2018 films with a positive budget."""
-    df = pd.read_csv(source)
+    df = read_movies(source)
     df = df[df["year"].between(YEAR_MIN, YEAR_MAX)].copy()
     df = df[df["production_budget"] > 0]
     return df
@@ -920,7 +944,7 @@ OUTCOME_FEATURES = (OUTCOME_BASE_FEATURES + ["holiday", "summer", "fall", "runti
  
 def load_outcome_films(source) -> pd.DataFrame:
     """2010-2018 films from the TMDB-enriched file that have a budget and a usable ROI."""
-    films = pd.read_csv(source)
+    films = read_movies(source, OUTCOME_COLUMNS + list(OUTCOME_SOURCES.values()))
     films = films[films["year"].between(YEAR_MIN, YEAR_MAX) & (films["production_budget"] > 0)]
     films = films.dropna(subset=["roi"]).copy()   # drops films with no reported box office
     films[GENRES] = films[GENRES].fillna(0).astype(int)
