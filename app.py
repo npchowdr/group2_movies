@@ -59,16 +59,26 @@ def planner_recommend(path: str, market_strength: float, budget: float, max_type
     return recommend_slates(costs, draws, budget, max_type, max_films, breakeven)
 
 
-RECENT_FILE = Path(__file__).parent / "data" / "recent_films_tmdb.csv"
+NEW_FILE = Path(__file__).parent / "data" / "films_2019_2026_tmdb.csv"   # newer films, from tmdb_recent.py
 
 
 @st.cache_data
 def cached_recent_films(path: str):
-    """The 2022-2024 films, or None if the file is missing or broken (the app works without them)."""
+    """The 2022-2024 films for the planner's comparison column, or None if the file is missing or broken."""
     try:
         return load_outcome_films(path, (RECENT_MIN, RECENT_MAX))
     except DataError:
         return None
+
+
+@st.cache_data
+def cached_training_films(base_path: str, new_path: str):
+    """Outcome predictor training films (2010-2024 without 2020-2021) and its test sets (2025, 2026 Jan-Aug).
+    Falls back to 2010-2018 with no test sets if the newer file is missing or broken."""
+    try:
+        return load_training_films(base_path, new_path), load_test_films(new_path)
+    except DataError:
+        return cached_outcome_films(base_path), None
 
 
 @st.cache_data
@@ -174,9 +184,11 @@ with tab_predictor:
     if outcome_error:
         st.error(f"The predictor can't load its data. {outcome_error}")
     else:
-        # Trained on every 2010-2018 film, so the sidebar filters don't change the model.
-        outcome_films = cached_outcome_films(outcome_file)
+        # Trained on every film from 2010-2024 except 2020-2021, so the sidebar filters don't change it.
+        outcome_films, test_sets = cached_training_films(str(outcome_file), str(NEW_FILE))
         outcome_model = cached_outcome_model(outcome_films)
+        train_years = (f"{YEAR_MIN}–{int(outcome_films['year'].max())}"
+                       + (" (without 2020–2021)" if test_sets is not None else ""))
  
         inputs, results = st.columns([1, 1.25], gap="large")
         with inputs:
@@ -215,37 +227,37 @@ with tab_predictor:
  
         base = outcome_base_rates(outcome_films)
         st.caption(
-            f"For reference, across all films from {YEAR_MIN}–{YEAR_MAX}: {base[0]:.0%} busted, "
+            f"For reference, across all films from {train_years}: {base[0]:.0%} busted, "
             f"{base[1]:.0%} landed in the middle, {base[2]:.0%} were breakouts. The model only uses what "
             "a studio knows before release (budget, genre, release month, rating, runtime, sequel status "
             "and source material), so treat these as rough odds, not predictions. The typical ROI is the steadier "
             "number; the expected ROI swings with a few big hits."
         )
 
-        recent = cached_recent_films(str(RECENT_FILE))
-        if recent is not None:
-            check = recent_check(outcome_model, outcome_films, recent, held_out_bust_auc(str(outcome_file)))
-            old, new = check.columns
-            st.warning(
-                f"These odds come from films released {YEAR_MIN}–{YEAR_MAX}. Films from {RECENT_MIN}–{RECENT_MAX} "
-                f"have done worse: {check.loc['Bust rate', new]:.0%} busted, against "
-                f"{check.loc['Predicted bust rate', new]:.0%} predicted by the model, so read the bust chance "
-                "above as a lower bound."
+        if test_sets is not None:
+            check = recent_check(outcome_model, outcome_films, test_sets, held_out_bust_auc(str(outcome_file)))
+            _, test, provisional = check.columns
+            st.info(
+                f"Tested on {check.loc['Films', test]:.0f} films from {TEST_YEAR} the model never saw: "
+                f"{check.loc['Bust rate', test]:.0%} busted against {check.loc['Predicted bust rate', test]:.0%} "
+                f"predicted. Early {PROVISIONAL_YEAR} films are busting more often "
+                f"({check.loc['Bust rate', provisional]:.0%}), partly because their box office isn't final yet."
             )
-            with st.expander(f"How the model holds up on {RECENT_MIN}–{RECENT_MAX} films"):
+            with st.expander(f"How the model holds up on {TEST_YEAR}–{PROVISIONAL_YEAR} films"):
                 shown = check.copy().astype(object)
                 for row in shown.index:
                     shown.loc[row] = [("—" if pd.isna(v) else f"{v:.0%}" if "rate" in row
                                        else f"{v:.2f}" if row != "Films" else f"{v:,.0f}") for v in check.loc[row]]
                 st.dataframe(shown, width="stretch")
                 st.caption(
-                    f"The model was trained only on {YEAR_MIN}–{YEAR_MAX} films and never saw the {len(recent)} "
-                    f"films from {RECENT_MIN}–{RECENT_MAX}. Bust AUC is how well it ranks busts (0.5 = coin flip); "
-                    f"the {YEAR_MIN}–{YEAR_MAX} value is from testing each year from 2014 on films it wasn't "
-                    "trained on. The newer films are the top-grossing ones TMDB lists, which leans toward hits, "
-                    "so the real drop is probably larger."
+                    f"The model trains on {train_years} and never sees {TEST_YEAR} or {PROVISIONAL_YEAR}. "
+                    "2020–2021 are left out because theaters were closed or limited. Bust AUC is how well it ranks "
+                    f"busts (0.5 = coin flip); the training value is from testing each year 2014–{YEAR_MAX} on "
+                    f"films it wasn't trained on. {PROVISIONAL_YEAR} counts only January–August releases and is "
+                    "provisional, since TMDB box office for recent films is updated late. Films after "
+                    f"{YEAR_MAX} are the top-grossing ones TMDB lists, which leans toward hits."
                 )
- 
+
 # ===================== Studio budget planner (TH) =====================
 with tab_planner:
     st.subheader("Studio budget planner")
@@ -307,7 +319,7 @@ with tab_planner:
                         f"{PLANNER_RISK_LEVELS[plan_risk][1]}.")
 
             # Editable slate: starts at the recommendation, and resets when any setting above changes.
-            recent = cached_recent_films(str(RECENT_FILE))
+            recent = cached_recent_films(str(NEW_FILE))
             recent_bust = (planner_types(recent)[0]["Bust"].to_numpy() * 100 if recent is not None
                            else np.full(len(film_types), np.nan))
             editor = film_types.assign(**{"Cost": film_types["Cost"] / 1e6, "Bust": film_types["Bust"] * 100,

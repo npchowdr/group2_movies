@@ -43,10 +43,10 @@ See [Data description](#data-description) for what each file and column holds.
 
 - **Outcomes:** Bust is a gross under 2.5x the budget (ROI below 1.5; see [Break-even](#break-even)). Breakout is ROI of 5 or more (it grossed 6x its budget or more). Middle is everything in between.
 - **Inputs, all known before release:** budget, genres, release month, US rating, runtime, sequel or franchise, and source material (book, comic, true story, video game, remake).
-- **Model:** the average of a logistic regression and a random forest, trained on the 1,450 films that have a usable ROI.
+- **Model:** the average of a logistic regression and a random forest, trained on 2,184 films: 1,450 from 2010-2018 (original dataset) and 734 from 2019 and 2022-2024 (TMDB). 2020-2021 are left out because theaters were closed or limited.
 - **ROI numbers:** Typical ROI is what a middle-of-the-road film like this earns. Expected ROI is the average return, each outcome's chance times that outcome's average ROI, with hits capped at +3,000% so one mega-hit can't distort it. Typical ROI is the steadier number, because a few blockbusters swing the average.
-- **Testing:** for each year from 2014 to 2018, the model trained only on earlier films and predicted that year. It ranked busts better than a budget-and-genre-only model (AUC 0.73 vs 0.69) and gave better probabilities than a flat guess (log loss 0.863 vs 0.971). Typical ROI missed by 3.21 on average, compared with 3.34 for always guessing the median.
-- **Limits:** these are rough odds, not predictions. The model doesn't use cast, director or marketing spend, and it only covers 2010-2018.
+- **Testing:** for each year from 2014 to 2018, the model trained only on earlier films and predicted that year. It ranked busts better than a budget-and-genre-only model (AUC 0.70 vs 0.65) and gave better probabilities than a flat guess (log loss 0.919 vs 1.011). On 183 films from 2025 it never saw, it predicted 53% busts against 54% actual (bust AUC 0.67). January-August 2026 is shown in the app as provisional, since its box office isn't final. Typical ROI missed by 3.21 on average, compared with 3.34 for always guessing the median.
+- **Limits:** these are rough odds, not predictions. The model doesn't use cast, director or marketing spend, and its films after 2018 are the top-grossing ones TMDB lists, which leans toward hits.
 
 
 ## Algorithm description
@@ -55,7 +55,7 @@ The app has three main algorithms: one that builds the dataset, one that predict
 
 - **Matching films to TMDB (`tmdb_enrich.py`):** Each film is matched to The Movie Database by searching its title, then scoring each candidate: 50% title similarity, 20% release date, 20% vote count, 10% language. The best match is kept and labeled `exact`, `likely` or `check`. A film counts as a sequel only if earlier films in its franchise came out first, so the model doesn't learn from the future.
 
-- **Outcome predictor:** The chances of bust, middle and breakout are the average of two models: a logistic regression (scaled and shrunk so it doesn't overfit) and a random forest (300 trees). Typical ROI averages a Ridge regression and a random forest that predict log(gross / budget). Expected ROI is the outcome chances times each outcome's average ROI, with hits capped at +3,000%. It is tested by training on earlier years only and predicting each year from 2014 to 2018.
+- **Outcome predictor:** The chances of bust, middle and breakout are the average of two models: a logistic regression (scaled and shrunk so it doesn't overfit) and a random forest (300 trees). Typical ROI averages a Ridge regression and a random forest that predict log(gross / budget). Expected ROI is the outcome chances times each outcome's average ROI, with hits capped at +3,000%. It is tested by training on earlier years only and predicting each year from 2014 to 2018, and on 2025 films after training through 2024.
 
 - **Budget planner:** Ten film types are defined by rules, such as genre and budget range. For each type, the app simulates 4,000 years by drawing real gross / budget results from films of that type. It then builds about 3,000 random slates that fit the budget and picks the best one for each risk level: Conservative (fewest losing years), Balanced (best typical year) or Aggressive (best good year). Edited slates are scored the same way.
 
@@ -72,6 +72,7 @@ The app has three main algorithms: one that builds the dataset, one that predict
 | `movie_roi.csv` | Our cleaned version of `final_dataset.csv` from [ntdoris/movie-revenue-analysis](https://github.com/ntdoris/movie-revenue-analysis): budgets and grosses from the [Numbers API](https://github.com/api-evangelist/numbers-api) joined with TMDB genres, popularity, ratings and language on year + title. 1,602 films (1946-2019), 38 columns. |
 | `data/movie_roi_tmdb.csv` | The same films plus runtime, US rating, franchise, cast, crew, keywords and source material from [TMDB](https://www.themoviedb.org/), added by `tmdb_enrich.py`. Matches: 1,488 exact, 54 likely, 3 manual, 2 none. |
 | `data/recent_films_tmdb.csv` | 534 top-grossing 2022-2024 films from TMDB with a budget and revenue, pulled by `tmdb_recent.py`. Test set only. |
+| `data/films_2019_2026_tmdb.csv` | 1,386 top-grossing 2019-2026 films from TMDB with a budget and revenue, pulled by `tmdb_recent.py`. The Outcome predictor trains on 2019 and 2022-2024 and tests on 2025 and January-August 2026; the planner compares against 2022-2024. |
 
 ### Cleaning
 
@@ -91,7 +92,7 @@ Raw file: 1,759 films, 39 columns. Cleaned: 1,602 films, 38 columns. Profit, `pc
 
 | | 2010-2018 films |
 | --- | --- |
-| Films | 1,547 with a budget (124-206 per year); 1,450 with box office, used by the Outcome predictor and Budget planner |
+| Films | 1,547 with a budget (124-206 per year); 1,450 with box office, used by the Budget planner and, with 734 newer films, the Outcome predictor |
 | Production budget | $20K to $410.6M, median $20M |
 | Worldwide gross | Median $46.8M |
 | ROI (profit / budget) | Median 1.24, mean 2.97 |
@@ -135,7 +136,7 @@ Budgets leave out marketing, and theaters keep about half of ticket sales, so a 
 - Theatrical box office only; streaming and home video are excluded.
 - 97% English-language and 90% US-made, so results say little about foreign or limited releases.
 - Small groups (Western, Documentary, G, NC-17) have too few films to trust on their own.
-- Models learn from 2010-2018; 2022-2024 films did worse (median ROI 0.81 vs 1.24).
+- The analysis tabs and planner learn from 2010-2018; 2022-2024 films did worse (median ROI 0.81 vs 1.24). The predictor trains through 2024, but its newer films come from TMDB's top-grossing lists.
 
 ## Ethical concerns
 
@@ -156,15 +157,17 @@ The main risks fall into four groups.
   those 97 cost $15M or less, so cheap films look safer than they are (survivorship bias).
 - **What types of movies have little data.** Documentaries, Westerns, non-English films, and G, NR and NC-17 films have too few
   examples for reliable results (see issues #19 and #20).
-- **When it is from.** Everything is learned from 2010-2018. In 2022-2024 the median ROI fell from 1.24
-  to 0.81, so the app's success rates are probably too optimistic today (see issue #21).
+- **When it is from.** The analysis tabs and planner learn from 2010-2018. In 2022-2024 the median ROI fell from 1.24
+  to 0.81, so their success rates are probably too optimistic today (see issue #21). The predictor now trains
+  through 2024 and is tested on 2025.
 
 **Mitigation:** the README documents the sources, cleaning, coverage and limits, and filtered views gray
 out or warn about small groups. Because the README is not enough on its own for public users:
-- The app itself should say that it covers 2010-2018, mostly English-language US films that reached
-  theaters. This note should appear on the predictor and planner, not only in the README.
+- The app itself should say which years and films it covers. The predictor and planner now show the years
+  they use and how they hold up on newer films; the mostly English-language, US coverage is not shown yet.
 - The predictor and planner should show a warning when a user picks a group with too little data.
-- Results should be reported by group and on 2022-2024 films.
+- Results should be reported by group. Results on newer films are now shown (2022-2024 in the planner,
+  2025-2026 in the predictor).
 
 
 ### 2. The models can push decisions toward the same kinds of films

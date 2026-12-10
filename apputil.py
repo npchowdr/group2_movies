@@ -14,7 +14,12 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
  
 YEAR_MIN, YEAR_MAX = 2010, 2018  # years with a meaningful sample (~120-200 films each)
-RECENT_MIN, RECENT_MAX = 2022, 2024  # newer films, used only to check whether the 2010s patterns still hold
+RECENT_MIN, RECENT_MAX = 2022, 2024  # newer films the planner compares its 2010-2018 bust rates with
+# Outcome predictor: trained on 2010-2024 and tested on 2025-2026. 2020-2021 are left out because theaters
+# were closed or limited (72-75% of films busted). 2026 counts only January-August releases, and is
+# provisional: later films are still earning, and TMDB box office for recent films is updated late.
+TRAIN_MAX, SKIP_YEARS = 2024, (2020, 2021)
+TEST_YEAR, PROVISIONAL_YEAR, PROVISIONAL_LAST_MONTH = 2025, 2026, 8
 GENRES = [
     "Action", "Adventure", "Animation", "Comedy", "Crime", "Documentary", "Drama",
     "Family", "Fantasy", "History", "Horror", "Music", "Mystery", "Romance",
@@ -1069,17 +1074,35 @@ def outcome_base_rates(films: pd.DataFrame) -> np.ndarray:
     return np.bincount(classes, minlength=3) / len(classes)
 
 
-def recent_check(model: OutcomeModel, films: pd.DataFrame, recent: pd.DataFrame,
+def load_training_films(base_source, new_source) -> pd.DataFrame:
+    """Outcome predictor training films: 2010-2018 from the original dataset plus 2019 and 2022-2024
+    from the newer TMDB file (2020-2021 skipped). `source` says which file each film came from."""
+    base = load_outcome_films(base_source).assign(source="The Numbers")
+    new = load_outcome_films(new_source, (YEAR_MAX + 1, TRAIN_MAX))
+    new = new[~new["year"].isin(SKIP_YEARS)].assign(source="TMDB")
+    films = pd.concat([base, new], ignore_index=True)
+    films[GENRES] = films[GENRES].fillna(0).astype(int)
+    return films
+
+
+def load_test_films(new_source) -> dict[str, pd.DataFrame]:
+    """Films the outcome model never sees: all of 2025, and January-August 2026 (provisional)."""
+    films = load_outcome_films(new_source, (TEST_YEAR, PROVISIONAL_YEAR))
+    late = (films["year"] == PROVISIONAL_YEAR) & (films["month"] > PROVISIONAL_LAST_MONTH)
+    return {f"{TEST_YEAR} (test)": films[films["year"] == TEST_YEAR],
+            f"{PROVISIONAL_YEAR} Jan-Aug (provisional)": films[(films["year"] == PROVISIONAL_YEAR) & ~late]}
+
+
+def recent_check(model: OutcomeModel, films: pd.DataFrame, tests: dict[str, pd.DataFrame],
                  older_auc: float = np.nan) -> pd.DataFrame:
-    """How the 2010-2018 patterns hold up on newer films the model never saw: median ROI, actual vs.
-    predicted bust and breakout rates, and how well the model ranks busts (AUC, 0.5 = coin flip).
-    Predicted rates on the training films match by design. older_auc is the held-out 2014-2018
-    score from evaluate_outcome_model (the model's own training films would flatter it)."""
+    """How the model holds up on films it never saw: median ROI, actual vs. predicted bust and
+    breakout rates, and how well it ranks busts (AUC, 0.5 = coin flip). One column for the training
+    films, then one per test set. Predicted rates on the training films match by design. older_auc
+    is the held-out 2014-2018 score from evaluate_outcome_model (training films would flatter it)."""
     from sklearn.metrics import roc_auc_score
 
     rows = {}
-    for label, f in {f"{YEAR_MIN}-{YEAR_MAX} (trained on)": films,
-                     f"{RECENT_MIN}-{RECENT_MAX} (never seen)": recent}.items():
+    for label, f in {f"Trained on ({YEAR_MIN}-{TRAIN_MAX})": films, **tests}.items():
         probs = model.predict_proba(f)
         actual, pred = outcome_base_rates(f), probs.mean(axis=0)
         rows[label] = {"Films": len(f), "Median ROI": f["roi"].median(),
