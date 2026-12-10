@@ -2,6 +2,8 @@
 
 A Streamlit app for exploring which kinds of movies pay off, which are risky, and how a studio could split a year's production budget, using 1,547 films released 2010-2018 (budgets, box office, and extra details from TMDB).
 
+Streamlit App URL - https://group2movies-zre5c7mtyapp727ke5jmyyc.streamlit.app/
+
 ## Run it locally
 
 ```
